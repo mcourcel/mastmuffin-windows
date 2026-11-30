@@ -1,0 +1,120 @@
+# MastMuffin for Windows
+
+MastMuffin is a Mastodon client that talks through your screen reader. It lets you read your Home feed, notifications, mentions and direct messages, follow conversations, post, reply, boost, favourite and bookmark, and play audio and YouTube links. It is the Windows version of MastMuffin for the BTSpeak, with the same keys wherever Windows allows.
+
+Each feed is an ordinary Windows list, one post per item, so your screen reader (JAWS, NVDA and others) reads each post as you arrow to it and shows it on your braille display, just as in any other list. Short messages, such as "Boosted" or "Home loaded", come through your screen reader too, using Prism. New posts arrive live while MastMuffin is open, with a short sound so you know something came in.
+
+## Getting Started
+
+Run MastMuffin.exe, or "Start MastMuffin.bat" if you run it from the Python source.
+
+### Logging In the First Time
+
+1. MastMuffin asks for your Mastodon server, for example allovertheplace.ca. Type it and press Enter.
+2. Your web browser opens at your server's own login page. Log in as you normally would, then choose Authorize.
+3. The page says you are logged in. MastMuffin says "Logged in" and opens your Home feed. If MastMuffin's window stays behind the browser, press Alt+Tab to get to it.
+
+MastMuffin remembers your login, so you only do this once. If you'd rather not use the browser, choose "Use an access token" and paste a token made in your Mastodon web settings, under Development.
+
+To log in to a different account, open the MastMuffin menu with Alt and choose "Log in to another account".
+
+### When MastMuffin Starts
+
+Your screen reader says the window and the Home list, and reads the post you're on. Use Up and Down Arrows to move between posts. Each post is read as you move to it, and moving on stops the reading straight away.
+
+## Feeds
+
+Press a number to open a feed:
+
+- 1: Home
+- 2: Notifications
+- 3: Mentions
+- 4: Direct Messages
+- 5: Sent, your own posts
+- 6: Bookmarks
+- 7: Favourites
+- 8: Hashtags you follow, each in its own feed
+
+Every feed except Home is fetched fresh when you open it. Home is kept up to date live, and remembers your place: when you come back, you land on the post you were reading, and MastMuffin tells you how many newer posts arrived, for example "Home loaded. 3 newer posts above." Press Up Arrow to read them.
+
+### Newest at the Top or Bottom
+
+Feeds start with the newest post at the top. Press Control+R, or choose "Newest posts at the bottom" in the MastMuffin menu, to have them run the other way, oldest to newest, like a chat. Then Up Arrow goes to older posts and Down Arrow to newer ones, and Home and End swap too. You stay on the post you were reading, and MastMuffin remembers your choice. Threads always read from the first post at the top.
+
+## Keys
+
+Press F1 or H at any time for the full list.
+
+| Key | What it does |
+| --- | --- |
+| 1 to 7 | Home, Notifications, Mentions, Direct Messages, Sent, Bookmarks, Favourites |
+| 8 | Hashtags you follow; open any hashtag; show hidden ones again |
+| a | Hashtags in the post: open, follow or unfollow, hide or show |
+| Up and Down Arrows | Previous and next post; Down on the last post loads older ones |
+| Page Up and Page Down | 10 posts up or down |
+| Home and End | Top and bottom of the feed |
+| Control+R | Newest posts at the top or the bottom |
+| w | Where you are |
+| c | Read the current post again |
+| v | Read the whole post in a viewer; Escape closes it |
+| i | Author's profile |
+| t | Open the thread |
+| Escape | Close the thread |
+| n | New post |
+| r | Reply to everyone in the conversation |
+| d | Direct message |
+| q | Quote the post in a post of your own |
+| p | New poll: question, answers, how long and multiple choice on one form |
+| Control+Shift+Enter | Open the post's link in your browser |
+| Shift+F10 or Applications | Menu of everything you can do with the post |
+| o | Vote in the post's poll, or hear its results |
+| e | Edit your post |
+| Delete | Delete your post |
+| f | Favourite, or remove it |
+| b | Boost, or remove it |
+| k | Bookmark, or remove it |
+| l | Follow or unfollow someone in the post, or anyone by typing their handle |
+| x | Hide or show boosts from someone you follow |
+| Enter | Play audio or a YouTube link |
+| Space | Pause or resume |
+| s | Stop playing |
+| m | What's playing and how far through |
+| [ and ] | Back or forward 10 seconds |
+| - and = | Volume down or up |
+| g | Refresh the current feed |
+| F1 or h | Help |
+| Alt+F4 | Quit |
+
+### Writing Posts
+
+Posts are typed in an ordinary edit box. Enter sends, Shift+Enter starts a new line, and Escape cancels. Below the box it shows how many characters you have left.
+
+Type @ and the start of a name, then Up and Down Arrows go through the people who match, and Tab puts the one you're on into your post.
+
+To attach pictures, video or sound to a new post, reply, direct message or quote, Tab to "Attach media" (or press Alt+M) and choose the file. MastMuffin then asks for a description of it for people who can't see or hear it. The attachments list shows what's attached, and "Remove attachment" (Alt+R) takes one off. Your server sets how many you can attach, usually 4 pictures, or 1 video or sound.
+
+## Audio and YouTube
+
+Press Enter on a post to play its audio attachment, an MP3 link in it, or a YouTube link in it. YouTube takes a few seconds to load; you can keep reading while it does, and MastMuffin says the video's title when it starts. Only the sound is played. Everything plays through Windows' own media player, so nothing extra needs installing.
+
+## Sounds
+
+- a single soft ping for a new post in Home
+- two notes going up for a mention
+- three notes coming down for a direct message
+
+If several things arrive at once, you hear only the most important one. Your own posts make no sound. The sounds are in the sounds folder, made by make_sounds.py.
+
+## Troubleshooting
+
+If MastMuffin says "Your saved login no longer works", the login box opens again.
+
+If you're offline, MastMuffin still opens and shows the posts it saved last time, and says "Could not refresh. Showing saved posts." when you open a feed.
+
+## Files
+
+Your login and saved posts are kept in the MastMuffin folder inside your AppData\Roaming folder (type %APPDATA%\MastMuffin in the Run box to open it). To log out completely, delete config.json there.
+
+## Running From Source
+
+Install Python 3.11 or later, then `pip install -r requirements.txt`, and run "Start MastMuffin.bat". To build the exe: `pyinstaller --noconfirm mastmuffin.spec`.

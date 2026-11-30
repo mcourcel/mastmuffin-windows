@@ -1,0 +1,823 @@
+"""
+MastMuffin's Mastodon side: the saved-posts database, the live stream, the
+feeds, and turning posts into the text that is spoken and shown. Nothing in
+here touches the window, so it can be tested on its own.
+
+Ported from the BTSpeak version (main.py); the logic is the same.
+"""
+import json
+import re
+import sqlite3
+import threading
+import time
+import warnings
+from datetime import datetime
+
+from bs4 import BeautifulSoup, MarkupResemblesLocatorWarning
+from mastodon import StreamListener
+
+# A post that is just a link makes BeautifulSoup print a warning.
+warnings.filterwarnings("ignore", category=MarkupResemblesLocatorWarning)
+
+# When several things arrive at once, only the most important one sounds.
+ALERT_PRIORITY = ['dm', 'mention', 'post']
+
+
+# --- Database ---
+
+class DatabaseManager:
+    def __init__(self, db_path):
+        self.conn = sqlite3.connect(db_path, check_same_thread=False)
+        # The live stream and the catch-up poll write from their own threads.
+        self.lock = threading.RLock()
+        self.create_tables()
+
+    def create_tables(self):
+        with self.lock:
+            self.conn.execute('''
+                CREATE TABLE IF NOT EXISTS posts (
+                    id TEXT,
+                    feed TEXT,
+                    created_at TIMESTAMP,
+                    raw_json TEXT,
+                    PRIMARY KEY (id, feed)
+                )
+            ''')
+            self.conn.commit()
+
+    def save_posts(self, feed_name, posts):
+        if not isinstance(posts, list):
+            posts = [posts]
+        with self.lock:
+            for item in posts:
+                if feed_name == "Home" and is_direct(item):
+                    continue
+                # The item's OWN id: a boost or notification has its own id,
+                # distinct from the post it is about, so two boosts of one
+                # post don't collide on one row.
+                if not item or 'id' not in item:
+                    continue
+                self.conn.execute('''
+                    INSERT OR REPLACE INTO posts (id, feed, created_at, raw_json)
+                    VALUES (?, ?, ?, ?)
+                ''', (str(item['id']), feed_name, str(item.get('created_at')),
+                      json.dumps(item, default=str)))
+            self.conn.commit()
+
+    def clear(self):
+        """Forget all saved posts, for a different account."""
+        with self.lock:
+            self.conn.execute("DELETE FROM posts")
+            self.conn.commit()
+
+    def replace_post(self, post):
+        """Store the edited version of a post wherever it's saved."""
+        with self.lock:
+            self.conn.execute("UPDATE posts SET raw_json = ? WHERE id = ?",
+                              (json.dumps(post, default=str), str(post['id'])))
+            self.conn.commit()
+
+    def delete_post(self, post_id):
+        """Remove a deleted post, and boosts and notifications of it."""
+        post_id = str(post_id)
+        with self.lock:
+            self.conn.execute('''
+                DELETE FROM posts WHERE id = ?
+                  OR CAST(json_extract(raw_json, '$.reblog.id') AS TEXT) = ?
+                  OR CAST(json_extract(raw_json, '$.status.id') AS TEXT) = ?
+            ''', (post_id, post_id, post_id))
+            self.conn.commit()
+
+    def delete_boosts_by(self, account_id):
+        """Remove the boosts an account made from the saved Home feed."""
+        with self.lock:
+            self.conn.execute('''
+                DELETE FROM posts WHERE feed = 'Home'
+                  AND json_extract(raw_json, '$.reblog') IS NOT NULL
+                  AND CAST(json_extract(raw_json, '$.account.id') AS TEXT) = ?
+            ''', (str(account_id),))
+            self.conn.commit()
+
+    def get_latest_id(self, feed_name):
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT id FROM posts WHERE feed = ? ORDER BY id DESC LIMIT 1", (feed_name,)).fetchone()
+        return row[0] if row else None
+
+    def count_newer(self, feed_name, post_id):
+        with self.lock:
+            return self.conn.execute("SELECT COUNT(*) FROM posts WHERE feed = ? AND id > ?",
+                                     (feed_name, str(post_id))).fetchone()[0]
+
+    def get_cached_posts(self, feed_name, limit=20, older_than_id=None):
+        with self.lock:
+            if older_than_id:
+                rows = self.conn.execute('''
+                    SELECT raw_json FROM posts WHERE feed = ? AND id < ?
+                    ORDER BY id DESC LIMIT ?
+                ''', (feed_name, str(older_than_id), limit)).fetchall()
+            else:
+                rows = self.conn.execute('''
+                    SELECT raw_json FROM posts WHERE feed = ?
+                    ORDER BY id DESC LIMIT ?
+                ''', (feed_name, limit)).fetchall()
+        return without_hidden(feed_name, [json.loads(r[0]) for r in rows])
+
+
+# --- Live stream ---
+
+class MastodonStreamer(StreamListener):
+    """Saves what arrives and calls notify(feeds_changed, alerts) on the
+    stream's own thread; the window hands that over to its own thread."""
+
+    def __init__(self, db, notify, my_id=None):
+        self.db = db
+        self.notify = notify
+        self.my_id = str(my_id) if my_id else None
+
+    def _alerts_for(self, kind, status=None):
+        # No sound for your own posts coming back from the server.
+        account = (status or {}).get('account') or {}
+        if self.my_id and str(account.get('id')) == self.my_id:
+            return set()
+        return {kind}
+
+    def on_update(self, status):
+        # Direct messages arrive here too; they're kept out of Home, and
+        # their sound comes from the mention notification.
+        if is_direct(status):
+            return
+        self.db.save_posts("Home", status)
+        self.notify({"Home"}, self._alerts_for('post', status) if not is_hidden(status) else set())
+
+    def on_conversation(self, conversation):
+        last_status = conversation.get('last_status')
+        if last_status:
+            self.db.save_posts("Direct Messages", last_status)
+            self.notify({"Direct Messages"}, set())
+
+    def on_notification(self, notification):
+        self.db.save_posts("Notifications", notification)
+        feeds, alerts = {"Notifications"}, set()
+        if notification.get('type') == 'mention':
+            self.db.save_posts("Mentions", notification)
+            feeds.add("Mentions")
+            # A direct message to you also arrives as a mention.
+            status = notification.get('status') or {}
+            alerts = self._alerts_for('dm' if status.get('visibility') == 'direct' else 'mention', status)
+        self.notify(feeds, alerts)
+
+    def on_status_update(self, status):
+        # Someone edited a post: show the new text wherever it's saved.
+        self.db.replace_post(status)
+        self.notify({"Home"}, set())
+
+    def on_delete(self, status_id):
+        self.db.delete_post(status_id)
+        self.notify({"Home"}, set())
+
+    def on_abort(self, err):
+        self.notify(set(), set(), error=str(err))
+
+
+def poll_for_missed_posts(mastodon, db, notify, stop, interval=30, my_id=None):
+    """The stream drops and reconnects silently and doesn't replay what was
+    missed meanwhile, so every so often ask for anything newer than what's
+    saved. Runs until stop is set."""
+    while not stop.wait(interval):
+        try:
+            latest_id = db.get_latest_id("Home")
+            if latest_id:
+                new_posts = mastodon.timeline_home(min_id=latest_id, limit=40)
+            else:
+                new_posts = mastodon.timeline_home(limit=40)
+            new_posts = [p for p in new_posts if not is_direct(p)]
+            if new_posts:
+                db.save_posts("Home", new_posts)
+                loud = any(str((p.get('account') or {}).get('id')) != str(my_id) and not is_hidden(p)
+                           for p in new_posts)
+                notify({"Home"}, {'post'} if loud else set())
+        except Exception:
+            pass  # a network hiccup; try again next time
+
+
+def most_important(alerts):
+    for kind in ALERT_PRIORITY:
+        if kind in alerts:
+            return kind
+    return None
+
+
+# --- Hashtags ---
+
+# Hidden hashtags live in one Mastodon filter on your account, so the website
+# and other apps hide them too. Each hashtag is a keyword in it. The BTSpeak
+# version uses the same filter, so hiding on one hides on both.
+HIDDEN_FILTER_TITLE = "MastMuffin hidden hashtags"
+HIDDEN_TAGS = {}        # hashtag name (lower case) -> keyword id in the filter
+HIDDEN_FILTER = {'id': None}
+
+def load_hidden_tags(mastodon):
+    HIDDEN_TAGS.clear()
+    HIDDEN_FILTER['id'] = None
+    try:
+        for f in mastodon.filters_v2():
+            if f.get('title') == HIDDEN_FILTER_TITLE:
+                HIDDEN_FILTER['id'] = f['id']
+                for kw in f.get('keywords') or []:
+                    HIDDEN_TAGS[kw['keyword'].lstrip('#').lower()] = kw['id']
+    except Exception:
+        pass
+
+def hide_tag(mastodon, name):
+    keyword = "#" + name
+    if HIDDEN_FILTER['id'] is None:
+        mastodon.create_filter_v2(HIDDEN_FILTER_TITLE, ["home", "notifications", "public"], "hide",
+                                  keywords_attributes=[{"keyword": keyword, "whole_word": True}])
+    else:
+        mastodon.add_filter_keyword_v2(HIDDEN_FILTER['id'], keyword, whole_word=True)
+    load_hidden_tags(mastodon)
+
+def show_tag(mastodon, name):
+    keyword_id = HIDDEN_TAGS.get(name.lower())
+    if keyword_id is not None:
+        if len(HIDDEN_TAGS) == 1 and HIDDEN_FILTER['id'] is not None:
+            mastodon.delete_filter_v2(HIDDEN_FILTER['id'])  # the last one: remove the empty filter
+        else:
+            mastodon.delete_filter_keyword_v2(keyword_id)
+    load_hidden_tags(mastodon)
+
+def is_hidden(item):
+    """True for a post with a hidden hashtag, or one a filter on your account
+    says to hide."""
+    target = get_target(item)
+    for post in (item, item.get('status') or {}, target):
+        for result in post.get('filtered') or []:
+            if (result.get('filter') or {}).get('filter_action') == 'hide':
+                return True
+    return any((tag.get('name') or "").lower() in HIDDEN_TAGS for tag in target.get('tags') or [])
+
+def without_hidden(feed_name, posts):
+    """A hashtag's own buffer shows everything in it, so opening a hidden
+    hashtag still works."""
+    if str(feed_name).startswith("#"):
+        return list(posts)
+    return [p for p in posts if not is_hidden(p)]
+
+def tag_feed_name(name):
+    return "#" + name.strip().lstrip("#").strip()
+
+def tags_in_post(item):
+    names = []
+    for tag in get_target(item).get('tags') or []:
+        if tag.get('name') and tag['name'].lower() not in [n.lower() for n in names]:
+            names.append(tag['name'])
+    return names
+
+
+# --- Reading posts ---
+
+def is_direct(item):
+    post = item.get('reblog') or item
+    return post.get('visibility') == 'direct'
+
+def get_target(item):
+    """The post an item is about: unwraps notifications and boosts."""
+    target = item.get('status') or item
+    return target.get('reblog') or target
+
+def get_audio_url(item):
+    target = get_target(item)
+    for attachment in target.get('media_attachments') or []:
+        url = attachment.get('url') or ""
+        if attachment.get('type') == 'audio' or url.lower().endswith('.mp3'):
+            return url
+    soup = BeautifulSoup(target.get('content') or '', "html.parser")
+    for a in soup.find_all('a', href=True):
+        if a['href'].lower().endswith('.mp3'):
+            return a['href']
+    return None
+
+YOUTUBE_LINK = re.compile(
+    r"https?://(?:www\.|m\.|music\.)?(?:youtube\.com/(?:watch\?|shorts/|live/)|youtu\.be/)\S+", re.I)
+
+def get_youtube_url(item):
+    target = get_target(item)
+    links = [a['href'] for a in BeautifulSoup(target.get('content') or '', "html.parser").find_all('a', href=True)]
+    card = target.get('card') or {}
+    if card.get('url'):
+        links.append(card['url'])
+    for link in links:
+        if YOUTUBE_LINK.match(link):
+            return link
+    return None
+
+def get_links(item):
+    """The web links in a post, as (text, address): not mentions or
+    hashtags. The link preview's address comes last if it isn't already in."""
+    target = get_target(item)
+    links, seen = [], set()
+    for post in (target, get_quoted_post(target) or {}):
+        soup = BeautifulSoup(get_post_html(post), "html.parser")
+        for a in soup.find_all('a', href=True):
+            classes = a.get("class") or []
+            if "mention" in classes or "hashtag" in classes or a.get_text().startswith(("#", "@")):
+                continue
+            url = a['href']
+            if url not in seen and url.startswith(("http://", "https://")):
+                seen.add(url)
+                links.append((a.get_text().strip() or url, url))
+    card = target.get('card') or {}
+    if card.get('url') and card['url'] not in seen:
+        links.append((card.get('title') or card['url'], card['url']))
+    return links
+
+QUOTE_UNAVAILABLE = {
+    'pending': "waiting for the author's approval",
+    'rejected': "the author declined the quote",
+    'revoked': "the author removed the quote",
+    'deleted': "the quoted post was deleted",
+    'unauthorized': "you can't see the quoted post",
+    'blocked_account': "you blocked the quoted account",
+    'blocked_domain': "you blocked the quoted server",
+    'muted_account': "you muted the quoted account",
+}
+
+def get_quoted_post(post):
+    quote = post.get('quote') or {}
+    if quote.get('state', 'accepted') != 'accepted':
+        return None
+    return quote.get('quoted_status') or None
+
+def describe_unavailable_quote(post):
+    quote = post.get('quote')
+    if not quote or get_quoted_post(post):
+        return None
+    return QUOTE_UNAVAILABLE.get(quote.get('state'), "the quoted post isn't available")
+
+def get_post_html(post):
+    """The post's HTML, without the "RE: link" line servers add for apps that
+    can't show quotes, when the quoted post itself is here to show."""
+    html = post.get('content') or ""
+    if 'quote-inline' in html and get_quoted_post(post):
+        soup = BeautifulSoup(html, "html.parser")
+        for line in soup.find_all(class_="quote-inline"):
+            line.decompose()
+        html = str(soup)
+    return html
+
+def clean_post_content(html_content):
+    soup = BeautifulSoup(html_content, "html.parser")
+    for mention in soup.find_all("a", class_="mention"):
+        # Hashtag links are marked "mention" too; keep those as plain #tag.
+        if "hashtag" in (mention.get("class") or []):
+            mention.replace_with(mention.get_text().strip())
+        else:
+            mention.decompose()
+    for a in soup.find_all('a'):
+        url = a.get('href', '')
+        if url and url not in a.text:
+            a.replace_with(f"{a.text} [{url}]")
+        else:
+            a.replace_with(a.get_text().strip())
+    for br in soup.find_all("br"):
+        br.replace_with(" ")
+    for p in soup.find_all("p"):
+        p.append(" ")
+    return re.sub(r"\s+", " ", soup.get_text()).strip()
+
+def get_clean_handle(account):
+    return f"@{account['acct']}"
+
+def get_display_name(account):
+    return (account or {}).get('display_name') or (account or {}).get('username') or "Unknown"
+
+def get_post_text(post):
+    """A post's text on one line, with its attachments described."""
+    attachments = post.get('media_attachments') or []
+    media_desc = ""
+    if attachments:
+        media_desc = " " + " ".join(
+            f"[{(m.get('type') or 'file').capitalize()}: {m.get('description') or ''}]" for m in attachments)
+    return clean_post_content(get_post_html(post)) + media_desc
+
+def get_full_post_text(item):
+    target = get_target(item)
+    if 'content' not in target:
+        return f"System notification: {item.get('type', 'Unknown event')}"
+    text = get_post_text(target)
+    quoted = get_quoted_post(target)
+    if quoted:
+        text += f" Quoting {get_display_name(quoted.get('account'))}: {get_post_text(quoted)}"
+    else:
+        unavailable = describe_unavailable_quote(target)
+        if unavailable:
+            text += f" (Quote not shown: {unavailable}.)"
+    return text
+
+def get_reply_target(post):
+    to_id = post.get('in_reply_to_account_id')
+    if not to_id:
+        return None
+    if str(to_id) == str((post.get('account') or {}).get('id')):
+        return "themselves"
+    for mention in post.get('mentions') or []:
+        if str(mention.get('id')) == str(to_id):
+            return mention.get('username') or mention.get('acct')
+    return "a post"
+
+def get_reply_participants(post, my_id=None):
+    """Everyone a reply should mention: the author, then everyone the post
+    mentions, without you and without repeats."""
+    people, seen = [], set()
+    for person in [post.get('account') or {}] + list(post.get('mentions') or []):
+        acct = person.get('acct')
+        if not acct or acct in seen or (my_id and str(person.get('id')) == str(my_id)):
+            continue
+        seen.add(acct)
+        people.append(person)
+    return people
+
+def list_names(names):
+    if len(names) > 1:
+        return f"{', '.join(names[:-1])} and {names[-1]}"
+    return names[0] if names else ""
+
+NOTIFICATION_PHRASES = {
+    'favourite': "favourited your post",
+    'reblog': "boosted your post",
+    'follow': "followed you",
+    'follow_request': "asked to follow you",
+    'update': "edited a post",
+    'status': "posted",
+    'quote': "quoted your post",
+}
+
+def get_post_summary(item):
+    """One line describing an item, e.g.
+    "Alex boosted Jessica replying to quin: text"."""
+    target = get_target(item)
+    text = get_full_post_text(item) if 'content' in target else ""
+
+    kind = item.get('type')  # only notifications have a type
+    if kind and kind != 'mention':
+        who = get_display_name(item.get('account'))
+        if kind in NOTIFICATION_PHRASES:
+            head = f"{who} {NOTIFICATION_PHRASES[kind]}"
+        elif kind == 'poll':
+            head = f"Poll ended, {get_display_name(target.get('account'))}"
+        else:
+            head = f"{who}, {kind.replace('_', ' ')}"
+        return f"{head}: {text}" if text else head
+
+    outer = item.get('status') or item
+    head = get_display_name(target.get('account'))
+    reply_to = get_reply_target(target)
+    if reply_to:
+        head += f" replying to {reply_to}"
+    if outer.get('reblog'):
+        head = f"{get_display_name(outer.get('account'))} boosted {head}"
+    if target.get('spoiler_text'):
+        head += f", content warning {target['spoiler_text']}"
+    return f"{head}: {text}"
+
+def get_post_paragraphs(html_content):
+    """The post's text with its paragraphs and line breaks kept, mentions
+    left in, and each link's address after its text."""
+    soup = BeautifulSoup(html_content or "", "html.parser")
+    for br in soup.find_all("br"):
+        br.replace_with("\n")
+    for a in soup.find_all("a"):
+        url = a.get("href", "")
+        if url and "mention" not in (a.get("class") or []) and url not in a.get_text():
+            a.replace_with(f"{a.get_text()} [{url}]")
+    paragraphs = [p.get_text() for p in soup.find_all("p")] or [soup.get_text()]
+    return "\n\n".join(p.strip() for p in paragraphs if p.strip())
+
+def format_date(value):
+    """'Thursday, October 30, 2026 at 2:15 PM' in local time."""
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return value
+    try:
+        local = value.astimezone()
+    except (AttributeError, ValueError, OSError):
+        return str(value)
+    hour = local.hour % 12 or 12
+    return (f"{local.strftime('%A, %B')} {local.day}, {local.year} at "
+            f"{hour}:{local.minute:02d} {'AM' if local.hour < 12 else 'PM'}")
+
+def post_view_text(item):
+    """The whole post, with who and when, for the viewer."""
+    target = get_target(item)
+    outer = item.get('status') or item
+    lines = []
+
+    kind = item.get('type')
+    if kind and kind != 'mention':
+        lines.append(get_post_summary(item).split(":", 1)[0] + ".")
+    author = target.get('account') or item.get('account') or {}
+    lines.append(f"From: {get_display_name(author)} ({get_clean_handle(author)})" if author.get('acct')
+                 else f"From: {get_display_name(author)}")
+    if outer.get('reblog'):
+        booster = outer.get('account') or {}
+        lines.append(f"Boosted by: {get_display_name(booster)} ({get_clean_handle(booster)})")
+    reply_to = get_reply_target(target)
+    if reply_to:
+        lines.append(f"Replying to: {reply_to}")
+    if target.get('created_at'):
+        lines.append(f"Posted: {format_date(target['created_at'])}")
+    if target.get('edited_at'):
+        lines.append(f"Edited: {format_date(target['edited_at'])}")
+    if target.get('visibility') in ('direct', 'private', 'unlisted'):
+        lines.append("Visibility: " + dict(direct='direct message', private='followers only',
+                                            unlisted='quiet public')[target['visibility']])
+    if target.get('spoiler_text'):
+        lines.append(f"Content warning: {target['spoiler_text']}")
+    lines.append("")
+
+    if 'content' in target:
+        lines.append(get_post_paragraphs(get_post_html(target)))
+    else:
+        lines.append("This notification has no post.")
+
+    quoted = get_quoted_post(target)
+    if quoted:
+        quoted_author = quoted.get('account') or {}
+        head = f"Quoting {get_display_name(quoted_author)}"
+        if quoted_author.get('acct'):
+            head += f" ({get_clean_handle(quoted_author)})"
+        if quoted.get('created_at'):
+            head += f", posted {format_date(quoted['created_at'])}"
+        lines += ["", head + ":"]
+        if quoted.get('spoiler_text'):
+            lines.append(f"Content warning: {quoted['spoiler_text']}")
+        lines.append(get_post_paragraphs(get_post_html(quoted)))
+        for m in quoted.get('media_attachments') or []:
+            lines.append(f"  {(m.get('type') or 'file').capitalize()}: {m.get('description') or 'no description'}")
+        if quoted.get('url'):
+            lines.append(quoted['url'])
+        lines.append("End of quote.")
+    else:
+        unavailable = describe_unavailable_quote(target)
+        if unavailable:
+            lines += ["", f"Quote not shown: {unavailable}."]
+
+    poll = target.get('poll')
+    if poll:
+        lines += ["", "Poll" + (" (ended)" if poll.get('expired') else "") + ":"]
+        for option in poll.get('options') or []:
+            lines.append(f"  {option.get('title')}: {option.get('votes_count') or 0} votes")
+
+    media = target.get('media_attachments') or []
+    if media:
+        lines += ["", "Attachments:"]
+        for m in media:
+            lines.append(f"  {(m.get('type') or 'file').capitalize()}: {m.get('description') or 'no description'}")
+
+    card = target.get('card') or {}
+    if card.get('url') and card.get('title'):
+        lines += ["", f"Link preview: {card['title']}"]
+        if card.get('description'):
+            lines.append(card['description'])
+        lines.append(card['url'])
+
+    if 'content' in target:
+        replies = target.get('replies_count') or 0
+        boosts = target.get('reblogs_count') or 0
+        favs = target.get('favourites_count') or 0
+        lines += ["", f"{plural(replies, 'reply', 'replies')}, {plural(boosts, 'boost')}, "
+                      f"{plural(favs, 'favourite')}."]
+        if target.get('url'):
+            lines.append(target['url'])
+    return "\n".join(lines)
+
+def plural(n, word, many=None):
+    return f"{n} {word if n == 1 else (many or word + 's')}"
+
+def get_profile_account(item):
+    target = get_target(item)
+    if 'content' in target and target.get('account'):
+        return target['account']
+    return item.get('account') or target.get('account')
+
+def describe_relationship(rel, is_me):
+    if is_me:
+        return ["This is you."]
+    if not rel:
+        return ["Following status: not available."]
+    lines = []
+    if rel.get('following'):
+        lines.append("You follow them.")
+    elif rel.get('requested'):
+        lines.append("You have asked to follow them; waiting for approval.")
+    else:
+        lines.append("You don't follow them.")
+    lines.append("They follow you." if rel.get('followed_by') else "They don't follow you.")
+    if rel.get('requested_by'):
+        lines.append("They have asked to follow you.")
+    if rel.get('following') and rel.get('notifying'):
+        lines.append("You get notified when they post.")
+    if rel.get('following') and rel.get('showing_reblogs') is False:
+        lines.append("Their boosts are hidden from your Home feed.")
+    if rel.get('muting'):
+        lines.append("You have muted them.")
+    if rel.get('blocking'):
+        lines.append("You have blocked them.")
+    if rel.get('blocked_by'):
+        lines.append("They have blocked you.")
+    if rel.get('domain_blocking'):
+        lines.append("You have blocked their server.")
+    if rel.get('note'):
+        lines.append(f"Your private note: {rel['note']}")
+    return lines
+
+def profile_text(account, rel, is_me, offline):
+    lines = [get_display_name(account), get_clean_handle(account)]
+    flags = []
+    if account.get('bot'):
+        flags.append("automated (bot) account")
+    if account.get('group'):
+        flags.append("group")
+    if account.get('locked'):
+        flags.append("approves followers by hand")
+    if flags:
+        lines.append("This is " + ", ".join(flags) + ".")
+    if account.get('moved'):
+        lines.append(f"This account has moved to {get_clean_handle(account['moved'])}.")
+    if offline:
+        lines.append("(Offline: showing what was saved with the post.)")
+
+    lines += ["", "Following:"] + describe_relationship(rel, is_me)
+
+    note = get_post_paragraphs(account.get('note') or '')
+    if note:
+        lines += ["", "About:", note]
+
+    fields = account.get('fields') or []
+    if fields:
+        lines += ["", "Profile details:"]
+        for field in fields:
+            value = get_post_paragraphs(field.get('value') or '')
+            verified = " (verified)" if field.get('verified_at') else ""
+            lines.append(f"  {field.get('name')}: {value}{verified}")
+
+    lines += ["", "Activity:",
+              f"  {account.get('statuses_count') or 0} posts",
+              f"  {account.get('following_count') or 0} following",
+              f"  {account.get('followers_count') or 0} followers"]
+    if account.get('created_at'):
+        lines.append(f"  Joined {format_date(account['created_at']).split(' at ')[0]}")
+    last = account.get('last_status_at')
+    if last:
+        shown = last if isinstance(last, str) and 'T' not in last else format_date(last).split(' at ')[0]
+        lines.append(f"  Last posted {shown}")
+    if account.get('url'):
+        lines += ["", account['url']]
+    return "\n".join(lines)
+
+def get_people_in_post(item, my_id=None):
+    """Everyone in a post you might want to follow, without you."""
+    target = get_target(item)
+    outer = item.get('status') or item
+    candidates = [target.get('account')]
+    if outer.get('reblog'):
+        candidates.append(outer.get('account'))
+    if item.get('type'):
+        candidates.append(item.get('account'))
+    candidates += list(target.get('mentions') or [])
+    people, seen = [], set()
+    for person in candidates:
+        if not person or not person.get('id'):
+            continue
+        pid = str(person['id'])
+        if pid in seen or (my_id is not None and pid == str(my_id)):
+            continue
+        seen.add(pid)
+        people.append(person)
+    return people
+
+def person_label(person):
+    name = person.get('display_name')
+    return f"{name} ({get_clean_handle(person)})" if name else get_clean_handle(person)
+
+
+# --- Feeds ---
+
+FEEDS = ["Home", "Notifications", "Mentions", "Direct Messages", "Sent", "Bookmarks", "Favourites"]
+# Feeds the server orders by when you saved the post. They page with the
+# server's own markers, not post ids.
+SAVED_ORDER_FEEDS = ("Bookmarks", "Favourites")
+last_pages = {}
+
+def fetch_feed(mastodon, db, feed_name, my_id=None):
+    """The newest posts in a feed, straight from the server. They're also
+    saved for when you're offline."""
+    if feed_name == "Home":
+        posts = [p for p in mastodon.timeline_home(limit=20) if not is_direct(p)]
+    elif feed_name == "Notifications":
+        posts = mastodon.notifications(limit=20)
+    elif feed_name == "Mentions":
+        posts = mastodon.notifications(types=["mention"], limit=20)
+    elif feed_name == "Direct Messages":
+        posts = [c['last_status'] for c in mastodon.conversations(limit=20) if c['last_status']]
+    elif feed_name == "Sent":
+        posts = mastodon.account_statuses(my_id or mastodon.account_verify_credentials()['id'], limit=20)
+    elif feed_name in SAVED_ORDER_FEEDS:
+        page = mastodon.bookmarks(limit=20) if feed_name == "Bookmarks" else mastodon.favourites(limit=20)
+        posts = last_pages[feed_name] = page
+    elif feed_name.startswith("#"):
+        posts = mastodon.timeline_hashtag(feed_name[1:], limit=20)
+    else:
+        return db.get_cached_posts(feed_name)
+    posts = list(posts)
+    if posts:
+        db.save_posts(feed_name, posts)
+    return without_hidden(feed_name, posts)
+
+def fetch_older(mastodon, db, feed_name, last_id, my_id=None):
+    """Posts older than last_id: from the saved posts if there are any, from
+    the server otherwise. Raises if the server can't be reached."""
+    older = [] if feed_name in SAVED_ORDER_FEEDS else db.get_cached_posts(feed_name, older_than_id=last_id)
+    if older:
+        return older
+    if feed_name == "Home":
+        older = [p for p in mastodon.timeline_home(max_id=last_id, limit=20) if not is_direct(p)]
+    elif feed_name == "Notifications":
+        older = mastodon.notifications(max_id=last_id, limit=20)
+    elif feed_name == "Mentions":
+        older = mastodon.notifications(types=["mention"], max_id=last_id, limit=20)
+    elif feed_name == "Direct Messages":
+        older = [c['last_status'] for c in mastodon.conversations(max_id=last_id, limit=20) if c['last_status']]
+    elif feed_name == "Sent":
+        older = mastodon.account_statuses(my_id or mastodon.account_verify_credentials()['id'],
+                                          max_id=last_id, limit=20)
+    elif feed_name.startswith("#"):
+        older = mastodon.timeline_hashtag(feed_name[1:], max_id=last_id, limit=20)
+    elif feed_name in SAVED_ORDER_FEEDS:
+        page = last_pages.get(feed_name)
+        page = mastodon.fetch_next(page) if page is not None else None
+        last_pages[feed_name] = page
+        older = page or []
+    older = list(older)
+    if older:
+        db.save_posts(feed_name, older)
+    return without_hidden(feed_name, older)
+
+
+# --- Threads ---
+
+def fetch_thread(mastodon, post):
+    """The whole conversation, oldest first, and where the post is in it."""
+    context = mastodon.status_context(post['id'])
+    thread = list(context['ancestors']) + [post] + list(context['descendants'])
+    return thread, len(context['ancestors'])
+
+def refetch_thread(mastodon, post, selected):
+    thread, position = fetch_thread(mastodon, post)
+    if selected is not None:
+        ids = [str(item['id']) for item in thread]
+        if str(selected['id']) in ids:
+            position = ids.index(str(selected['id']))
+    return thread, position
+
+
+# --- Polls ---
+
+POLL_DURATIONS = [
+    (300, "5 minutes"), (1800, "30 minutes"), (3600, "1 hour"), (6 * 3600, "6 hours"),
+    (12 * 3600, "12 hours"), (86400, "1 day"), (3 * 86400, "3 days"), (7 * 86400, "7 days"),
+]
+
+def poll_limits(mastodon):
+    """(most answers, longest answer, shortest and longest duration)."""
+    try:
+        polls = mastodon.instance_v2()['configuration']['polls']
+        return (polls['max_options'], polls['max_characters_per_option'],
+                polls['min_expiration'], polls['max_expiration'])
+    except Exception:
+        return 4, 50, 300, 2629746
+
+def post_limits(mastodon):
+    """(longest post in characters, most attachments) the server allows."""
+    try:
+        statuses = mastodon.instance_v2()['configuration']['statuses']
+        return int(statuses['max_characters']), int(statuses.get('max_media_attachments') or 4)
+    except Exception:
+        return 500, 4
+
+def describe_poll_results(poll):
+    own = set(poll.get('own_votes') or [])
+    parts = []
+    for i, option in enumerate(poll.get('options') or []):
+        votes = option.get('votes_count')
+        part = f"{option.get('title')}: " + ("hidden" if votes is None else plural(votes, "vote"))
+        if i in own:
+            part += " (your vote)"
+        parts.append(part)
+    voters = poll.get('voters_count')
+    if voters is None:
+        voters = poll.get('votes_count') or 0
+    return ", ".join(parts) + f". {voters} {'person' if voters == 1 else 'people'} voted."

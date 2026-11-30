@@ -1,0 +1,5 @@
+mastodon.py>=2.3.3
+beautifulsoup4>=4.11.2
+wxPython>=4.2
+prismatoid
+yt-dlp
