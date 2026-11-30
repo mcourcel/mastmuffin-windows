@@ -3,3 +3,4 @@ beautifulsoup4>=4.11.2
 wxPython>=4.2
 prismatoid
 yt-dlp
+av

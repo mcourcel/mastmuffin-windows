@@ -11,6 +11,7 @@ Start with --login to log in to a different account.
 import mimetypes
 import os
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
@@ -382,6 +383,58 @@ def download_youtube(url, path):
             raise RuntimeError("YouTube refused it")
     if not os.path.exists(path):
         raise RuntimeError("no file was made")
+    repack(path)
+
+
+def repack(path):
+    """YouTube's sound comes packed for streaming (DASH), and Windows'
+    player refuses some of those files outright. Copying the sound into an
+    ordinary .m4a fixes that. Nothing is converted, so it takes a moment and
+    sounds the same. If it can't be done, the file is left as it was."""
+    try:
+        import av
+    except ImportError:
+        return
+    fixed = path + ".fixing"
+    try:
+        with av.open(path) as source:
+            if not source.streams.audio:
+                return
+            audio = source.streams.audio[0]
+            fmt = "mp4" if audio.codec_context.name == "aac" else None
+            if fmt is None:
+                return   # not AAC (say, Opus in WebM): leave it alone
+            with av.open(fixed, "w", format=fmt) as out:
+                copy = out.add_stream_from_template(audio)
+                for packet in source.demux(audio):
+                    if packet.dts is None:
+                        continue
+                    packet.stream = copy
+                    out.mux(packet)
+        os.replace(fixed, path)
+    except Exception as e:
+        timing.log(f"  could not repack {path}: {e}")
+    finally:
+        if os.path.exists(fixed):
+            try:
+                os.remove(fixed)
+            except OSError:
+                pass
+
+
+PLAYER_TEMP = os.path.join(tempfile.gettempdir(), "MastMuffin")
+
+
+def clear_player_temp():
+    """Remove YouTube sound fetched for playing earlier (not downloads you
+    saved: those are wherever you put them)."""
+    if not os.path.isdir(PLAYER_TEMP):
+        return
+    for name in os.listdir(PLAYER_TEMP):
+        try:
+            os.remove(os.path.join(PLAYER_TEMP, name))
+        except OSError:
+            pass   # still open in the player
 
 
 # --- Audio player ---
@@ -399,6 +452,9 @@ class Player:
         # What was last asked to play, for Control+D: ('audio', url, name)
         # or ('youtube', page url, None).
         self.source = None
+        self.fallback = None
+        self.ticket = 0
+        self.started_at = 0.0
 
     def is_playing(self):
         """Something is playing or paused."""
@@ -414,24 +470,60 @@ class Player:
             self.ctrl.Bind(wx.media.EVT_MEDIA_LOADED, self._loaded)
         return self.ctrl
 
-    def play(self, url, title, announce):
+    # How long Windows' player gets to really start before MastMuffin
+    # decides it won't.
+    START_WAIT = 5.0
+
+    def play(self, url, title, announce, fallback=None):
+        """Play url (a web address or a file). "announce" is said once the
+        sound has really started. If it doesn't start, fallback is called
+        (YouTube's way round it), or MastMuffin says it couldn't play it."""
         try:
             ctrl = self._control()
         except Exception as e:
             say(f"Could not start the media player. {e}")
             return
         ctrl.Stop()
-        self.title, self.announce = title, announce
-        if not ctrl.LoadURI(url):
-            say("Could not play it.")
+        self.title, self.announce, self.fallback = title, announce, fallback
+        self.ticket = self.loading
+        self.started_at = time.monotonic()
+        loaded = ctrl.Load(url) if os.path.isfile(url) else ctrl.LoadURI(url)
+        if not loaded:
+            self._failed()
+            return
+        wx.CallLater(250, self._watch, self.ticket)
 
     def _loaded(self, event):
         self.ctrl.Play()
-        if self.announce:
-            # Starting Windows' player can make the screen reader speak
-            # about the window, so let that pass first.
-            announcer.disturb()
-            say(self.announce)
+
+    def _watch(self, ticket):
+        """Wait until the sound has really started, then say so. Windows'
+        player can say a file is loaded and then never play it."""
+        if ticket != self.loading or self.ctrl is None:
+            return   # you've asked for something else, or stopped it
+        state = self.ctrl.GetState()
+        if state == self.media.MEDIASTATE_PAUSED:
+            return   # you paused it, so it must have started
+        if state == self.media.MEDIASTATE_PLAYING and self.ctrl.Tell() > 0:
+            if self.announce:
+                # Starting Windows' player can make the screen reader speak
+                # about the window, so let that pass first.
+                announcer.disturb()
+                say(self.announce)
+            return
+        if time.monotonic() - self.started_at > self.START_WAIT:
+            self.ctrl.Stop()
+            self._failed()
+            return
+        wx.CallLater(250, self._watch, ticket)
+
+    def _failed(self):
+        timing.log(f"  player would not start {self.title!r}; fallback: {bool(self.fallback)}")
+        if self.fallback:
+            fallback, self.fallback = self.fallback, None
+            fallback()
+        else:
+            say("Could not play it.")
 
     def play_youtube(self, url):
         self.source = ('youtube', url, None)
@@ -451,7 +543,26 @@ class Player:
                 wx.CallAfter(say, "Could not load the video.")
                 return
             if ticket == self.loading:
-                wx.CallAfter(self.play, stream, title, f"Playing {title}.")
+                wx.CallAfter(self.play, stream, title, f"Playing {title}.",
+                             lambda: self._fetch_youtube(url, title, ticket))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _fetch_youtube(self, url, title, ticket):
+        """Windows' player wouldn't play YouTube's stream: fetch the sound
+        into a file, repack it into an ordinary .m4a, and play that."""
+        say("Getting it ready...")
+
+        def worker():
+            clear_player_temp()
+            try:
+                os.makedirs(PLAYER_TEMP, exist_ok=True)
+                path = os.path.join(PLAYER_TEMP, f"youtube-{ticket}-{int(time.time())}.m4a")
+                download_youtube(url, path)
+            except Exception:
+                say("Could not load the video.")
+                return
+            if ticket == self.loading:
+                wx.CallAfter(self.play, path, title, f"Playing {title}.")
         threading.Thread(target=worker, daemon=True).start()
 
     def _state(self):
@@ -515,8 +626,10 @@ class Player:
         if self.ctrl is not None:
             try:
                 self.ctrl.Stop()
+                self.ctrl.Load("")   # let go of the file so it can be removed
             except Exception:
                 pass
+        clear_player_temp()
 
 
 # --- Dialogs ---
