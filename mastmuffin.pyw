@@ -15,7 +15,7 @@ import threading
 import time
 import webbrowser
 import winsound
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import wx
 
@@ -104,6 +104,7 @@ S: stop.
 M: what's playing, and how far through it is.
 Left and Right brackets: back or forward 10 seconds.
 Minus and Equals: volume down or up.
+Control+D: download the post's audio, or its YouTube link's sound, to a file. A Save box lets you choose the name and folder; it starts in the folder you saved to last. With no audio in the post, it downloads what's playing. You can keep reading while it downloads, and MastMuffin says when it's saved.
 
 Other
 G: refresh the current feed.
@@ -319,6 +320,70 @@ def clock(ms):
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
+# --- Audio files ---
+
+def youtube_options(**more):
+    opts = {'quiet': True, 'no_warnings': True, 'noplaylist': True,
+            'format': YOUTUBE_AUDIO_FORMAT, 'socket_timeout': 20}
+    opts.update(more)
+    return opts
+
+
+def safe_file_name(text, limit=120):
+    """text made fit for a Windows file name."""
+    bad = '<>:"/\\|?*'
+    cleaned = "".join(" " if c in bad or ord(c) < 32 else c for c in text)
+    cleaned = " ".join(cleaned.split()).strip(" .")[:limit].strip(" .")
+    return cleaned or "audio"
+
+
+def audio_file_name(item, url):
+    """A name to offer for a post's audio. An MP3 link usually has a
+    proper name of its own; an attachment's is a server code, so it's named
+    after who posted it and when instead."""
+    path_name = os.path.basename(unquote(urlparse(url).path))
+    ext = os.path.splitext(path_name)[1].lower() or ".mp3"
+    post = get_target(item)
+    attached = any((a.get('url') or "") == url for a in post.get('media_attachments') or [])
+    if path_name and not attached:
+        return safe_file_name(os.path.splitext(path_name)[0]) + ext
+    who = get_display_name(post.get('account') or {}) or "audio"
+    when = str(post.get('created_at') or "")[:10]
+    return safe_file_name(f"{who} {when}") + ext
+
+
+def download_file(url, path):
+    """Download url to path. It goes to a .part file first, so a download
+    that fails part way never leaves half a file under your name."""
+    import requests
+    partial = path + ".part"
+    try:
+        with requests.get(url, stream=True, timeout=30,
+                          headers={'User-Agent': f"{APP_NAME}/Windows"}) as response:
+            response.raise_for_status()
+            with open(partial, "wb") as f:
+                for chunk in response.iter_content(64 * 1024):
+                    f.write(chunk)
+        os.replace(partial, path)
+    finally:
+        if os.path.exists(partial):
+            os.remove(partial)
+
+
+def download_youtube(url, path):
+    """Save a YouTube link's sound to path (no conversion, so nothing extra
+    needs installing)."""
+    import yt_dlp
+    # % starts a yt-dlp name pattern, so a % in the folder or name is doubled.
+    opts = youtube_options(outtmpl={'default': path.replace("%", "%%")}, fixup='never',
+                           overwrites=True, noprogress=True)
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        if ydl.download([url]) != 0:
+            raise RuntimeError("YouTube refused it")
+    if not os.path.exists(path):
+        raise RuntimeError("no file was made")
+
+
 # --- Audio player ---
 
 class Player:
@@ -331,6 +396,14 @@ class Player:
         self.title = ""
         self.announce = None
         self.loading = 0  # bumped for each request, so a slow lookup can't override a newer one
+        # What was last asked to play, for Control+D: ('audio', url, name)
+        # or ('youtube', page url, None).
+        self.source = None
+
+    def is_playing(self):
+        """Something is playing or paused."""
+        state = self._state()
+        return state is not None and state != self.media.MEDIASTATE_STOPPED
 
     def _control(self):
         if self.ctrl is None:
@@ -361,6 +434,7 @@ class Player:
             say(self.announce)
 
     def play_youtube(self, url):
+        self.source = ('youtube', url, None)
         self.loading += 1
         ticket = self.loading
         say("Loading video...")
@@ -368,9 +442,7 @@ class Player:
         def worker():
             try:
                 import yt_dlp
-                opts = {'quiet': True, 'no_warnings': True, 'noplaylist': True,
-                        'format': YOUTUBE_AUDIO_FORMAT, 'socket_timeout': 20}
-                with yt_dlp.YoutubeDL(opts) as ydl:
+                with yt_dlp.YoutubeDL(youtube_options()) as ydl:
                     info = ydl.extract_info(url, download=False)
                 stream, title = info.get('url'), info.get('title') or "the video"
                 if not stream:
@@ -938,6 +1010,8 @@ class MainFrame(wx.Frame):
         help_item = menu.Append(wx.ID_HELP, "&Keys and help\tF1")
         self.order_item = menu.AppendCheckItem(wx.ID_ANY, "&Newest posts at the bottom\tCtrl+R")
         self.order_item.Check(self.newest_at_bottom())
+        download_item = menu.Append(wx.ID_ANY, "&Download audio...\tCtrl+D")
+        self.Bind(wx.EVT_MENU, lambda e: self.acting_on(self.download_audio), download_item)
         self.timing_item = menu.AppendCheckItem(wx.ID_ANY, "Record a &timing log")
         self.timing_item.Check(timing.enabled)
         self.Bind(wx.EVT_MENU, lambda e: self.toggle_timing(), self.timing_item)
@@ -1052,11 +1126,17 @@ class MainFrame(wx.Frame):
         if self.poll_stop:
             self.poll_stop.set()
         if self.stream is not None:
-            try:
-                self.stream.close()
-            except Exception:
-                pass
-            self.stream = None
+            # Closing the live connection can wait on the server for 5 to
+            # 10 seconds, which made quitting slow. Nothing needs to wait for
+            # it, so it's closed in the background.
+            stream, self.stream = self.stream, None
+
+            def close_stream():
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+            threading.Thread(target=close_stream, daemon=True, name="close live connection").start()
 
     def switch_account(self):
         if not self.confirm("Log out of this account and log in to another one?", default=False):
@@ -1073,6 +1153,7 @@ class MainFrame(wx.Frame):
         say("Home loaded.", interrupt=False)
 
     def on_close(self, event):
+        self.Hide()
         self.beat_timer.Stop()
         self.stop_session()
         self.player.close()
@@ -1587,6 +1668,8 @@ class MainFrame(wx.Frame):
         add("Open link", "Ctrl+Shift+Enter", self.open_link, bool(item and core.get_links(item)))
         add("Play audio or video", "Enter", self.play,
             bool(item and (core.get_audio_url(item) or core.get_youtube_url(item))))
+        add("Download audio", "Ctrl+D", self.download_audio,
+            bool(item and (core.get_audio_url(item) or core.get_youtube_url(item))))
         add("Vote or see poll results", "O", self.vote, bool(post.get('poll')))
         add("View whole post", "V", self.view_post, bool(item))
         add("Open thread", "T", self.open_thread, has_post)
@@ -1632,6 +1715,7 @@ class MainFrame(wx.Frame):
         audio_url = core.get_audio_url(item)
         if audio_url:
             self.player.loading += 1
+            self.player.source = ('audio', audio_url, audio_file_name(item, audio_url))
             say("Loading audio...")
             self.player.play(audio_url, "audio", "Playing audio.")
             return
@@ -1640,6 +1724,83 @@ class MainFrame(wx.Frame):
             self.player.play_youtube(youtube_url)
         else:
             say("No audio or YouTube link found.")
+
+    # --- Downloading audio ---
+
+    def download_audio(self):
+        """Control+D: save the post's audio, or its YouTube link's sound, to
+        a file you name. With no audio in the post, what's playing."""
+        item = self.current()
+        audio_url = core.get_audio_url(item) if item else None
+        youtube_url = None if audio_url or not item else core.get_youtube_url(item)
+        if audio_url:
+            source = ('audio', audio_url, audio_file_name(item, audio_url))
+        elif youtube_url:
+            source = ('youtube', youtube_url, None)
+        elif self.player.source and self.player.is_playing():
+            source = self.player.source
+            say("Downloading what's playing.")
+        else:
+            say("No audio or YouTube link to download.")
+            return
+        kind, url, name = source
+        if kind == 'audio':
+            path = self.ask_save_path(name)
+            if path:
+                self.start_download(lambda: download_file(url, path), path)
+            return
+
+        # YouTube: find the title first, to name the file after it.
+        say("Getting the video's title...")
+
+        def worker():
+            try:
+                import yt_dlp
+                with yt_dlp.YoutubeDL(youtube_options()) as ydl:
+                    info = ydl.extract_info(url, download=False)
+            except Exception:
+                say("Could not find the video.")
+                return
+            title = info.get('title') or "YouTube audio"
+            wx.CallAfter(self.acting_on, lambda: self._save_youtube(url, info, title))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _save_youtube(self, url, info, title):
+        path = self.ask_save_path(safe_file_name(title) + "." + (info.get('ext') or "m4a"))
+        if path:
+            self.start_download(lambda: download_youtube(url, path), path)
+
+    def ask_save_path(self, name):
+        """The standard Save box, starting in the folder you saved to last
+        (your Downloads folder the first time). None if cancelled."""
+        folder = self.settings.get('download_folder')
+        if not folder or not os.path.isdir(folder):
+            folder = os.path.join(os.path.expanduser("~"), "Downloads")
+        ext = os.path.splitext(name)[1] or ".mp3"
+        dlg = wx.FileDialog(self, "Save audio as", folder, name,
+                            f"Audio (*{ext})|*{ext}|All files|*.*",
+                            wx.FD_SAVE | wx.FD_OVERWRITE_PROMPT)
+        path = dlg.GetPath() if dlg.ShowModal() == wx.ID_OK else None
+        dlg.Destroy()
+        if path:
+            self.settings['download_folder'] = os.path.dirname(path)
+            mastauth.save_settings(self.settings)
+        return path
+
+    def start_download(self, download, path):
+        """Download in the background, so you can keep reading, and say when
+        it's done."""
+        name = os.path.basename(path)
+        say(f"Downloading {name}...")
+
+        def worker():
+            try:
+                download()
+            except Exception as e:
+                say(f"Could not download {name}. {e}")
+                return
+            say(f"Saved {name}.")
+        threading.Thread(target=worker, daemon=True).start()
 
     # --- Favourite, boost, bookmark ---
 

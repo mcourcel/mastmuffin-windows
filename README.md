@@ -81,6 +81,7 @@ Press F1 or H at any time for the full list.
 | m | What's playing and how far through |
 | [ and ] | Back or forward 10 seconds |
 | - and = | Volume down or up |
+| Control+D | Download the audio or YouTube sound to a file |
 | g | Refresh the current feed |
 | F1 or h | Help |
 | Alt+F4 | Quit |
@@ -96,6 +97,8 @@ To attach pictures, video or sound to a new post, reply, direct message or quote
 ## Audio and YouTube
 
 Press Enter on a post to play its audio attachment, an MP3 link in it, or a YouTube link in it. YouTube takes a few seconds to load; you can keep reading while it does, and MastMuffin says the video's title when it starts. Only the sound is played. Everything plays through Windows' own media player, so nothing extra needs installing.
+
+To keep a copy, press Control+D. The Save box opens with a name filled in: an MP3 link's own name, the video's title for YouTube, or who posted it and when for an attached sound. Change the name or folder if you like and press Enter. You can keep reading while it downloads, and MastMuffin says "Saved" when it's done. The Save box starts in the folder you saved to last, your Downloads folder the first time. If the post you're on has no audio, Control+D downloads whatever is playing. YouTube sound is saved as it comes, usually an .m4a file, which Windows' media player and most others play.
 
 ## Sounds
 
