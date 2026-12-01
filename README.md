@@ -20,7 +20,9 @@ To log in to a different account, open the MastMuffin menu with Alt and choose "
 
 ### When MastMuffin Starts
 
-Your screen reader says the window and the Home list, and reads the post you're on. Use Up and Down Arrows to move between posts. Each post is read as you move to it, and moving on stops the reading straight away.
+MastMuffin fetches the newest 50 posts in your Home feed, which takes a couple of seconds, then your screen reader says the window and the Home list, and reads the newest post. If you're offline, you get the 50 newest posts saved last time. Use Up and Down Arrows to move between posts. Each post is read as you move to it, and moving on stops the reading straight away.
+
+Each post ends with roughly when it was posted, such as "Posted 3 minutes ago", "Posted 2 hours ago" or, after four weeks, "Posted on October 21". For a boost it's when the original was posted, and for a notification such as a favourite, when it happened. The times are brought up to date every minute, but never on the post you're on, so your screen reader isn't made to read it again; it catches up once you move off it. C reads the post you're on with the time as of now.
 
 ## Feeds
 
@@ -67,6 +69,7 @@ Press F1 or H at any time for the full list.
 | p | New poll: question, answers, how long and multiple choice on one form |
 | Control+Shift+Enter | Open the post's link in your browser |
 | Shift+F10 or Applications | Menu of everything you can do with the post |
+| Control+T | Translate the post into English; again to read it in a viewer |
 | o | Vote in the post's poll, or hear its results |
 | e | Edit your post |
 | Delete | Delete your post |
@@ -99,6 +102,12 @@ To attach pictures, video or sound to a new post, reply, direct message or quote
 Press Enter on a post to play its audio attachment, an MP3 link in it, or a YouTube link in it. YouTube takes a few seconds to load; you can keep reading while it does, and MastMuffin says the video's title when it starts. Only the sound is played. Everything plays through Windows' own media player, so nothing extra needs installing.
 
 To keep a copy, press Control+D. The Save box opens with a name filled in: an MP3 link's own name, the video's title for YouTube, or who posted it and when for an attached sound. Change the name or folder if you like and press Enter. You can keep reading while it downloads, and MastMuffin says "Saved" when it's done. The Save box starts in the folder you saved to last, your Downloads folder the first time. If the post you're on has no audio, Control+D downloads whatever is playing. YouTube sound is saved as it comes, usually an .m4a file, which Windows' media player and most others play.
+
+## Translating
+
+Press Control+T on a post in another language. MastMuffin says "Translating...", then reads it in English, starting with the language it was in, for example "Translated from French: Hello everyone". Press Control+T again on the same post to open the translation in a viewer, to read line by line or in braille; Escape closes it. If the post is already in English, MastMuffin says so.
+
+Translations come from Google Translate's free service, which needs no account. The words of a post you translate, and nothing else, are sent to Google, and only when you press Control+T. If your Mastodon server offers translation itself, MastMuffin uses that instead.
 
 ## Sounds
 

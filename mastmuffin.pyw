@@ -29,8 +29,10 @@ from core import (get_target, get_post_summary, get_display_name, get_clean_hand
 
 try:
     import prism
-except Exception:
+    PRISM_ERROR = None
+except Exception as e:
     prism = None
+    PRISM_ERROR = f"{type(e).__name__}: {e}"
 
 APP_NAME = "MastMuffin"
 APP_DIR = os.path.dirname(sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__))
@@ -59,6 +61,7 @@ Each feed except Home is fetched fresh when you open it. Home keeps your place, 
 Control+R: newest posts at the top or at the bottom. At the top, Down Arrow goes to older posts; at the bottom, Up Arrow does, and Home and End swap too. You stay on the same post, and MastMuffin remembers your choice. Threads always read from the first post at the top.
 
 Moving around
+Each post ends with roughly when it was posted, such as "Posted 3 minutes ago" (for a boost, when the original was posted; for a notification, when it happened). The times are brought up to date every minute, except on the post you're on; C reads it with the time as of now.
 Up and Down Arrows: previous and next post, read aloud. Moving past the oldest post loads older posts.
 Page Up and Page Down: 10 posts up or down.
 Home: the top of the feed: the newest post, or the oldest loaded with newest at the bottom.
@@ -97,6 +100,7 @@ A: the hashtags in the post: open one, follow or unfollow it, or hide or show it
 Links and the context menu
 Control+Shift+Enter: open the post's link in your web browser. With more than one link, choose which from a list.
 Shift+F10 or the Applications key: a menu of everything you can do with the post you're on, each with its key.
+Control+T: translate the post into English. MastMuffin says "Translating...", then reads the translation and the language it came from. Press Control+T again on the same post to read the translation in a viewer, at your own pace. Translations come from Google Translate's free service, so the words of a post you translate are sent to Google.
 
 Audio and YouTube
 Enter: play the post's audio, an MP3 link in it, or its YouTube link (sound only).
@@ -130,11 +134,13 @@ class Speech:
         self._ctx = None
         self._backend = None
         self._found_at = 0.0
+        self.error = None
         if prism:
             try:
                 self._ctx = prism.Context()
-            except Exception:
+            except Exception as e:
                 self._ctx = None
+                self.error = f"{type(e).__name__}: {e}"
 
     def _get_backend(self, fresh=False):
         if fresh or self._backend is None or time.monotonic() - self._found_at > self.RECHECK:
@@ -193,6 +199,8 @@ class Timing:
 
 
 timing = Timing()
+if PRISM_ERROR or speech.error:
+    timing.error(f"Speech library could not load, so MastMuffin can't speak: {PRISM_ERROR or speech.error}")
 
 
 def _speak(text, interrupt=True):
@@ -1104,6 +1112,12 @@ class MainFrame(wx.Frame):
         self.beat_timer = wx.Timer(self)
         self.Bind(wx.EVT_TIMER, self.heartbeat, self.beat_timer)
         self.beat_timer.Start(100)
+        self.ages = {}  # post id -> "posted 3 minutes ago", as last worked out
+        self.translations = {}  # post id -> (translation, language name), for Control+T again
+        self.server_translates = None  # found out the first time you translate
+        self.age_timer = wx.Timer(self)
+        self.Bind(wx.EVT_TIMER, lambda e: self.refresh_ages(), self.age_timer)
+        self.age_timer.Start(60 * 1000)
         self.Bind(wx.EVT_CLOSE, self.on_close)
         self.Bind(wx.EVT_ACTIVATE, self.on_activate)
         announcer.frame = self
@@ -1125,6 +1139,8 @@ class MainFrame(wx.Frame):
         self.order_item.Check(self.newest_at_bottom())
         download_item = menu.Append(wx.ID_ANY, "&Download audio...\tCtrl+D")
         self.Bind(wx.EVT_MENU, lambda e: self.acting_on(self.download_audio), download_item)
+        translate_item = menu.Append(wx.ID_ANY, "&Translate post\tCtrl+T")
+        self.Bind(wx.EVT_MENU, lambda e: self.acting_on(self.translate), translate_item)
         self.timing_item = menu.AppendCheckItem(wx.ID_ANY, "Record a &timing log")
         self.timing_item.Check(timing.enabled)
         self.Bind(wx.EVT_MENU, lambda e: self.toggle_timing(), self.timing_item)
@@ -1209,12 +1225,12 @@ class MainFrame(wx.Frame):
         core.load_hidden_tags(mastodon)
         self.limit, self.max_media = core.post_limits(mastodon)
 
-        self.timeline = self.db.get_cached_posts("Home")
-        if not self.timeline:
-            try:
-                self.timeline = core.fetch_feed(mastodon, self.db, "Home", self.my_id)
-            except Exception:
-                self.timeline = []
+        # The newest posts, fresh from the server; offline, the ones saved
+        # last time.
+        try:
+            self.timeline = core.fetch_home_start(mastodon, self.db)
+        except Exception:
+            self.timeline = self.db.get_cached_posts("Home", limit=core.START_POSTS)
 
         def notify(feeds, alerts, error=None):
             try:
@@ -1268,6 +1284,7 @@ class MainFrame(wx.Frame):
     def on_close(self, event):
         self.Hide()
         self.beat_timer.Stop()
+        self.age_timer.Stop()
         self.stop_session()
         self.player.close()
         self.Destroy()
@@ -1327,11 +1344,13 @@ class MainFrame(wx.Frame):
 
     def say_current(self, interrupt=True):
         item = self.current()
-        say(self.summary(item) if item else NO_POSTS, interrupt)
+        say(self.summary(item, fresh=True) if item else NO_POSTS, interrupt)
 
-    def summary(self, item):
-        """The line the list shows for a post, worked out once per version
-        of the post."""
+    def summary(self, item, fresh=False):
+        """The line the list shows for a post: its text, worked out once per
+        version of the post, then how long ago it was posted. The time is
+        the one last worked out (refresh_ages keeps them up to date), or with
+        fresh, the time now."""
         target = get_target(item)
         key = (str(item.get('id')), str(target.get('edited_at')), str(target.get('id')))
         text = self.summaries.get(key)
@@ -1339,7 +1358,37 @@ class MainFrame(wx.Frame):
             if len(self.summaries) > 5000:
                 self.summaries.clear()
             text = self.summaries[key] = get_post_summary(item)
-        return text
+        post_id = str(item.get('id'))
+        age = core.post_age(item) if fresh else self.ages.get(post_id)
+        if age is None:
+            age = self.ages[post_id] = core.post_age(item)
+        if not age:
+            return text
+        text = text.rstrip()
+        return f"{text}{'' if text.endswith(('.', '!', '?')) else '.'} {age[0].upper()}{age[1:]}."
+
+    def refresh_ages(self):
+        """Once a minute: bring the "posted 3 minutes ago" up to date. The
+        post you're on is left alone (the screen reader would read it again
+        if it changed); it catches up once you've moved off it."""
+        if not self.timeline or getattr(self, 'acting', 0) or not self.IsActive():
+            return
+        current = self.current()
+        current_id = str(current.get('id')) if current else None
+        changed = False
+        for item in self.timeline:
+            post_id = str(item.get('id'))
+            if post_id == current_id:
+                continue
+            age = core.post_age(item)
+            if self.ages.get(post_id) != age:
+                self.ages[post_id] = age
+                changed = True
+        if len(self.ages) > 5000:
+            keep = {str(item.get('id')) for item in self.timeline}
+            self.ages = {k: v for k, v in self.ages.items() if k in keep}
+        if changed:
+            self.update_view()
 
     def display_index(self, row):
         """Where a post (by its place in the newest-first list) is on screen."""
@@ -1783,6 +1832,7 @@ class MainFrame(wx.Frame):
             bool(item and (core.get_audio_url(item) or core.get_youtube_url(item))))
         add("Download audio", "Ctrl+D", self.download_audio,
             bool(item and (core.get_audio_url(item) or core.get_youtube_url(item))))
+        add("Translate", "Ctrl+T", self.translate, has_post)
         add("Vote or see poll results", "O", self.vote, bool(post.get('poll')))
         add("View whole post", "V", self.view_post, bool(item))
         add("Open thread", "T", self.open_thread, has_post)
@@ -1837,6 +1887,49 @@ class MainFrame(wx.Frame):
             self.player.play_youtube(youtube_url)
         else:
             say("No audio or YouTube link found.")
+
+    # --- Translating ---
+
+    def translate(self):
+        """Control+T: say the post in English. Pressed again on the same
+        post, the translation opens in the viewer to read at your own pace."""
+        item = self.current()
+        post = get_target(item) if item else {}
+        if 'content' not in post:
+            say("No post to translate.")
+            return
+        post_id = str(post.get('id'))
+        if post_id in self.translations:
+            translated, language = self.translations[post_id]
+            author = get_display_name(post.get('account'))
+            self.view(f"Translated from {language}", f"{author}, translated from {language}:\n\n{translated}")
+            return
+        say("Translating...")
+        session = self.session
+
+        def worker():
+            try:
+                if self.server_translates is None:
+                    self.server_translates = core.server_translates(self.mastodon)
+                translated, language = core.translate_post(self.mastodon, item, self.server_translates)
+            except Exception:
+                say("Could not translate it.")
+                return
+            if translated is None:
+                say(f"It's already in {language}.")
+                return
+            wx.CallAfter(self._translated, session, post_id, translated, language)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _translated(self, session, post_id, translated, language):
+        self.translations[post_id] = (translated, language)
+        if len(self.translations) > 200:
+            self.translations.pop(next(iter(self.translations)))
+        current = self.current()
+        if session != self.session or not current or str(get_target(current).get('id')) != post_id:
+            say(f"Translated from {language}. Go back to the post and press Control+T to read it.")
+            return
+        say(f"Translated from {language}: " + " ".join(translated.split()))
 
     # --- Downloading audio ---
 

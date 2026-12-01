@@ -11,7 +11,7 @@ import sqlite3
 import threading
 import time
 import warnings
-from datetime import datetime
+from datetime import datetime, timezone
 
 from bs4 import BeautifulSoup, MarkupResemblesLocatorWarning
 from mastodon import StreamListener
@@ -68,6 +68,12 @@ class DatabaseManager:
         """Forget all saved posts, for a different account."""
         with self.lock:
             self.conn.execute("DELETE FROM posts")
+            self.conn.commit()
+
+    def clear_feed(self, feed_name):
+        """Forget one feed's saved posts."""
+        with self.lock:
+            self.conn.execute("DELETE FROM posts WHERE feed = ?", (feed_name,))
             self.conn.commit()
 
     def replace_post(self, post):
@@ -494,6 +500,134 @@ def get_post_paragraphs(html_content):
     paragraphs = [p.get_text() for p in soup.find_all("p")] or [soup.get_text()]
     return "\n\n".join(p.strip() for p in paragraphs if p.strip())
 
+# --- Translating ---
+
+LANGUAGE_NAMES = {
+    'af': "Afrikaans", 'ar': "Arabic", 'bg': "Bulgarian", 'bn': "Bengali", 'ca': "Catalan",
+    'cs': "Czech", 'cy': "Welsh", 'da': "Danish", 'de': "German", 'el': "Greek", 'en': "English",
+    'eo': "Esperanto", 'es': "Spanish", 'et': "Estonian", 'eu': "Basque", 'fa': "Persian",
+    'fi': "Finnish", 'fr': "French", 'ga': "Irish", 'gd': "Scottish Gaelic", 'gl': "Galician",
+    'he': "Hebrew", 'iw': "Hebrew", 'hi': "Hindi", 'hr': "Croatian", 'hu': "Hungarian",
+    'hy': "Armenian", 'id': "Indonesian", 'is': "Icelandic", 'it': "Italian", 'ja': "Japanese",
+    'ka': "Georgian", 'ko': "Korean", 'la': "Latin", 'lt': "Lithuanian", 'lv': "Latvian",
+    'mk': "Macedonian", 'ms': "Malay", 'mt': "Maltese", 'nl': "Dutch", 'no': "Norwegian",
+    'nb': "Norwegian", 'nn': "Norwegian", 'pl': "Polish", 'pt': "Portuguese", 'ro': "Romanian",
+    'ru': "Russian", 'sk': "Slovak", 'sl': "Slovenian", 'sq': "Albanian", 'sr': "Serbian",
+    'sv': "Swedish", 'sw': "Swahili", 'ta': "Tamil", 'th': "Thai", 'tl': "Filipino",
+    'tr': "Turkish", 'uk': "Ukrainian", 'ur': "Urdu", 'vi': "Vietnamese", 'zh': "Chinese",
+    'zh-CN': "Chinese", 'zh-TW': "Chinese", 'yi': "Yiddish",
+}
+
+def language_name(code):
+    code = (code or "").strip()
+    return (LANGUAGE_NAMES.get(code) or LANGUAGE_NAMES.get(code.split("-")[0].lower())
+            or code or "another language")
+
+def translation_source(item):
+    """The post's words to translate: its content warning and text, with
+    line breaks kept and links shown by their words only, so the
+    translator doesn't mangle web addresses. Empty if there's no post."""
+    post = get_target(item) if item else {}
+    if 'content' not in post:
+        return ""
+    soup = BeautifulSoup(get_post_html(post), "html.parser")
+    for br in soup.find_all("br"):
+        br.replace_with("\n")
+    for a in soup.find_all("a"):
+        a.replace_with(a.get_text())
+    paragraphs = [p.get_text() for p in soup.find_all("p")] or [soup.get_text()]
+    text = "\n\n".join(p.strip() for p in paragraphs if p.strip())
+    if post.get('spoiler_text'):
+        text = f"{post['spoiler_text']}\n\n{text}" if text else post['spoiler_text']
+    return text
+
+def translate_with_google(text, to="en"):
+    """Google Translate's free web service (the one its own web page uses;
+    no account or key). Returns (translation, source language code)."""
+    import requests
+    response = requests.post(
+        "https://translate.googleapis.com/translate_a/single",
+        params={'client': 'gtx', 'sl': 'auto', 'tl': to, 'dt': 't', 'ie': 'UTF-8', 'oe': 'UTF-8'},
+        data={'q': text}, timeout=15)
+    response.raise_for_status()
+    data = response.json()
+    translated = "".join(part[0] for part in (data[0] or []) if part and part[0])
+    return translated.strip(), (data[2] if len(data) > 2 else None)
+
+def server_translates(mastodon):
+    """Whether the Mastodon server itself offers translation."""
+    try:
+        config = mastodon.instance_v2().get('configuration') or {}
+        return bool((config.get('translation') or {}).get('enabled'))
+    except Exception:
+        return False
+
+def translate_post(mastodon, item, use_server=False, to="en"):
+    """Translate the post into English: by the Mastodon server if it offers
+    it, otherwise by Google. Returns (translation, language name), or
+    (None, language name) if it's already in English."""
+    post = get_target(item)
+    if use_server:
+        try:
+            result = mastodon.status_translate(post['id'], lang=to)
+            html = (f"<p>{result['spoiler_text']}</p>" if result.get('spoiler_text') else "") + (result.get('content') or "")
+            return get_post_paragraphs(html), language_name(result.get('detected_source_language'))
+        except Exception:
+            pass  # fall back to Google
+    text = translation_source(item)
+    if not text:
+        raise ValueError("no text")
+    translated, source = translate_with_google(text, to)
+    if (source or "").split("-")[0].lower() == to or translated == text:
+        return None, language_name(source or to)
+    return translated, language_name(source)
+
+def parse_time(value):
+    """A time from the server or the saved posts, as a datetime (or None)."""
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if not isinstance(value, datetime):
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value
+
+def how_long_ago(value, now=None):
+    """'3 minutes ago', '2 hours ago', '4 days ago', 'just now', or for
+    anything over four weeks old the date, such as 'on November 3'."""
+    when = parse_time(value)
+    if when is None:
+        return ""
+    now = now or datetime.now(timezone.utc)
+    seconds = (now - when).total_seconds()
+    if seconds < 60:
+        return "just now"
+    minutes = int(seconds // 60)
+    if minutes < 60:
+        return f"{plural(minutes, 'minute')} ago"
+    hours = minutes // 60
+    if hours < 24:
+        return f"{plural(hours, 'hour')} ago"
+    days = hours // 24
+    if days < 28:
+        return f"{plural(days, 'day')} ago"
+    local, today = when.astimezone(), now.astimezone()
+    date = f"{local.strftime('%B')} {local.day}"
+    return f"on {date}" if local.year == today.year else f"on {date}, {local.year}"
+
+def post_age(item, now=None):
+    """When an item happened, for the end of its line in the list: 'posted
+    3 minutes ago' for a post (a boosted post's own time), '3 minutes ago'
+    for a notification such as a favourite."""
+    kind = item.get('type')
+    if kind and kind != 'mention':
+        return how_long_ago(item.get('created_at'), now)
+    ago = how_long_ago(get_target(item).get('created_at'), now)
+    return f"posted {ago}" if ago else ""
+
 def format_date(value):
     """'Thursday, October 30, 2026 at 2:15 PM' in local time."""
     if isinstance(value, str):
@@ -736,6 +870,27 @@ def fetch_feed(mastodon, db, feed_name, my_id=None):
     if posts:
         db.save_posts(feed_name, posts)
     return without_hidden(feed_name, posts)
+
+START_POSTS = 50
+
+def fetch_home_start(mastodon, db, count=START_POSTS):
+    """The newest count posts in Home, for when MastMuffin opens. The
+    server gives at most 40 at a time, so it may ask more than once. What
+    was saved from last time is replaced, so there's no gap between last
+    time's posts and today's when you read down. Raises if the server can't
+    be reached (the saved posts are then left as they were)."""
+    posts, max_id = [], None
+    while len(posts) < count:
+        page = list(mastodon.timeline_home(max_id=max_id, limit=40) if max_id
+                    else mastodon.timeline_home(limit=40))
+        if not page:
+            break
+        posts += [p for p in page if not is_direct(p)]
+        max_id = page[-1]['id']
+    db.clear_feed("Home")
+    if posts:
+        db.save_posts("Home", posts)
+    return db.get_cached_posts("Home", limit=count)
 
 def fetch_older(mastodon, db, feed_name, last_id, my_id=None):
     """Posts older than last_id: from the saved posts if there are any, from
