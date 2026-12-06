@@ -50,6 +50,8 @@ def load_settings():
         return {}
 
 def save_settings(settings):
+    """Write all the settings. Use update_setting to change one, so two
+    copies of MastMuffin open at once don't undo each other's choices."""
     try:
         os.makedirs(CONFIG_DIR, exist_ok=True)
         tmp = SETTINGS_PATH + ".tmp"
@@ -205,3 +207,12 @@ class BrowserLogin:
                 login.on_done(acct, None)
 
         return Handler
+
+def update_setting(settings, key, value):
+    """Change one setting: in settings (this copy's) and in the file, on top
+    of whatever is in the file now, so another copy of MastMuffin's changes
+    are kept rather than overwritten."""
+    settings[key] = value
+    on_disk = load_settings()
+    on_disk[key] = value
+    save_settings(on_disk)

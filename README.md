@@ -95,6 +95,8 @@ Posts are typed in an ordinary edit box. Enter sends, Shift+Enter starts a new l
 
 Type @ and the start of a name, then Up and Down Arrows go through the people who match, and Tab puts the one you're on into your post.
 
+When you reply or send a direct message, Tab from the box to the list of people in the conversation. Everyone starts ticked; arrow to anyone who asked to be left out and press Space to untick them, so their @name isn't added. A direct message needs at least one person ticked. The count of characters left includes the @names that will be added.
+
 To attach pictures, video or sound to a new post, reply, direct message or quote, Tab to "Attach media" (or press Alt+M) and choose the file. MastMuffin then asks for a description of it for people who can't see or hear it. The attachments list shows what's attached, and "Remove attachment" (Alt+R) takes one off. Your server sets how many you can attach, usually 4 pictures, or 1 video or sound.
 
 ## Audio and YouTube
@@ -107,7 +109,7 @@ To keep a copy, press Control+D. The Save box opens with a name filled in: an MP
 
 Press Control+T on a post in another language. MastMuffin says "Translating...", then reads it in English, starting with the language it was in, for example "Translated from French: Hello everyone". Press Control+T again on the same post to open the translation in a viewer, to read line by line or in braille; Escape closes it. If the post is already in English, MastMuffin says so.
 
-Translations come from Google Translate's free service, which needs no account. The words of a post you translate, and nothing else, are sent to Google, and only when you press Control+T. If your Mastodon server offers translation itself, MastMuffin uses that instead.
+Translations come from Google Translate's free service, which needs no account. Google sometimes refuses for a while, so MastMuffin then tries Google's other address, and then MyMemory, another free service. The words of a post you translate, and nothing else, are sent to them, and only when you press Control+T. If your Mastodon server offers translation itself, MastMuffin uses that instead.
 
 ## Sounds
 

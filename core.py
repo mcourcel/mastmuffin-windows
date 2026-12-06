@@ -375,11 +375,9 @@ def get_post_html(post):
 def clean_post_content(html_content):
     soup = BeautifulSoup(html_content, "html.parser")
     for mention in soup.find_all("a", class_="mention"):
-        # Hashtag links are marked "mention" too; keep those as plain #tag.
-        if "hashtag" in (mention.get("class") or []):
-            mention.replace_with(mention.get_text().strip())
-        else:
-            mention.decompose()
+        # People's @names and hashtags (also marked "mention") stay as
+        # plain text, as written: @name, #tag.
+        mention.replace_with(mention.get_text().strip())
     for a in soup.find_all('a'):
         url = a.get('href', '')
         if url and url not in a.text:
@@ -542,17 +540,67 @@ def translation_source(item):
     return text
 
 def translate_with_google(text, to="en"):
-    """Google Translate's free web service (the one its own web page uses;
-    no account or key). Returns (translation, source language code)."""
+    """Google Translate's free services (no account or key). Google
+    sometimes blocks one of its addresses for a while ("Too Many
+    Requests"), so the other is tried too. Returns (translation, source
+    language code)."""
     import requests
-    response = requests.post(
-        "https://translate.googleapis.com/translate_a/single",
-        params={'client': 'gtx', 'sl': 'auto', 'tl': to, 'dt': 't', 'ie': 'UTF-8', 'oe': 'UTF-8'},
-        data={'q': text}, timeout=15)
-    response.raise_for_status()
-    data = response.json()
-    translated = "".join(part[0] for part in (data[0] or []) if part and part[0])
-    return translated.strip(), (data[2] if len(data) > 2 else None)
+    errors = []
+    try:
+        # The address Google's own Chrome extension uses.
+        response = requests.post("https://clients5.google.com/translate_a/t",
+                                 params={'client': 'dict-chrome-ex', 'sl': 'auto', 'tl': to},
+                                 data={'q': text}, timeout=15)
+        response.raise_for_status()
+        data = response.json()
+        first = data[0]
+        if isinstance(first, list):          # [[translation, source]]
+            return str(first[0]).strip(), (first[1] if len(first) > 1 else None)
+        return str(first).strip(), None      # [translation] when sl isn't auto
+    except Exception as e:
+        errors.append(e)
+    try:
+        response = requests.post("https://translate.googleapis.com/translate_a/single",
+                                 params={'client': 'gtx', 'sl': 'auto', 'tl': to, 'dt': 't',
+                                         'ie': 'UTF-8', 'oe': 'UTF-8'},
+                                 data={'q': text}, timeout=15)
+        response.raise_for_status()
+        data = response.json()
+        translated = "".join(part[0] for part in (data[0] or []) if part and part[0])
+        return translated.strip(), (data[2] if len(data) > 2 else None)
+    except Exception as e:
+        errors.append(e)
+    raise errors[-1]
+
+def translate_with_mymemory(text, source, to="en"):
+    """MyMemory's free service, used if Google won't answer. It needs the
+    language the post is in (Mastodon records it for most posts) and takes
+    under 500 characters at a time, so long posts go a paragraph at a time."""
+    import requests
+    chunks, current = [], ""
+    for paragraph in text.split("\n\n"):
+        while len(paragraph) > 450:              # one very long paragraph
+            cut = paragraph.rfind(" ", 0, 450)
+            cut = cut if cut > 0 else 450
+            chunks.append(paragraph[:cut])
+            paragraph = paragraph[cut:].strip()
+        if current and len(current) + 2 + len(paragraph) > 450:
+            chunks.append(current)
+            current = paragraph
+        else:
+            current = f"{current}\n\n{paragraph}" if current else paragraph
+    if current:
+        chunks.append(current)
+    translated = []
+    for chunk in chunks:
+        response = requests.get("https://api.mymemory.translated.net/get",
+                                params={'q': chunk, 'langpair': f"{source}|{to}"}, timeout=15)
+        response.raise_for_status()
+        data = response.json()
+        if str(data.get('responseStatus')) != "200":
+            raise RuntimeError(data.get('responseDetails') or "MyMemory refused")
+        translated.append(data['responseData']['translatedText'])
+    return "\n\n".join(translated).strip(), source
 
 def server_translates(mastodon):
     """Whether the Mastodon server itself offers translation."""
@@ -564,7 +612,7 @@ def server_translates(mastodon):
 
 def translate_post(mastodon, item, use_server=False, to="en"):
     """Translate the post into English: by the Mastodon server if it offers
-    it, otherwise by Google. Returns (translation, language name), or
+    it, otherwise by Google, or MyMemory if Google won't answer. Returns (translation, language name), or
     (None, language name) if it's already in English."""
     post = get_target(item)
     if use_server:
@@ -577,7 +625,15 @@ def translate_post(mastodon, item, use_server=False, to="en"):
     text = translation_source(item)
     if not text:
         raise ValueError("no text")
-    translated, source = translate_with_google(text, to)
+    try:
+        translated, source = translate_with_google(text, to)
+    except Exception:
+        language = (post.get('language') or "").split("-")[0].lower()
+        if language == to:
+            return None, language_name(language)
+        if not language:
+            raise
+        translated, source = translate_with_mymemory(text, language, to)
     if (source or "").split("-")[0].lower() == to or translated == text:
         return None, language_name(source or to)
     return translated, language_name(source)

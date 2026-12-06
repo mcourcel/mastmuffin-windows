@@ -40,6 +40,9 @@ SOUNDS_DIR = os.path.join(APP_DIR, "sounds")
 ALERT_SOUNDS = {'post': "new-post.wav", 'mention': "mention.wav", 'dm': "direct-message.wav"}
 FEED_KEYS = {str(i + 1): name for i, name in enumerate(core.FEEDS)}
 NAV_KEYS = (wx.WXK_UP, wx.WXK_DOWN, wx.WXK_PAGEUP, wx.WXK_PAGEDOWN, wx.WXK_HOME, wx.WXK_END)
+NUMPAD_NAV = {wx.WXK_NUMPAD_UP: wx.WXK_UP, wx.WXK_NUMPAD_DOWN: wx.WXK_DOWN,
+              wx.WXK_NUMPAD_PAGEUP: wx.WXK_PAGEUP, wx.WXK_NUMPAD_PAGEDOWN: wx.WXK_PAGEDOWN,
+              wx.WXK_NUMPAD_HOME: wx.WXK_HOME, wx.WXK_NUMPAD_END: wx.WXK_END}
 MEDIA_WILDCARD = ("Pictures, video and sound|*.jpg;*.jpeg;*.png;*.gif;*.webp;*.heic;*.avif;*.mp4;*.mov;*.webm;"
                   "*.m4v;*.mp3;*.m4a;*.ogg;*.oga;*.opus;*.wav;*.flac;*.aac|All files|*.*")
 YOUTUBE_AUDIO_FORMAT ="bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best"
@@ -86,6 +89,7 @@ O: vote in the post's poll, or hear its results.
 E: edit your post.
 Delete: delete your post, after you confirm.
 In the box where you type: Enter sends, Shift+Enter starts a new line, Escape cancels. Type @ and the start of a name, then Up and Down Arrows go through the people who match, and Tab puts the one you're on into your post.
+When you reply or send a direct message, Tab from the box to the list of people in the conversation. Everyone starts ticked; arrow to anyone who asked to be left out and press Space to untick them, so their @name isn't added. A direct message needs at least one person ticked.
 Attachments: in the box where you type a new post, reply, direct message or quote, Tab to "Attach media" (or press Alt+M), choose a picture, video or sound, then type a description of it for people who can't see or hear it. The attachments list shows what's attached; "Remove attachment" (Alt+R) takes the selected one off.
 
 Responding
@@ -100,7 +104,7 @@ A: the hashtags in the post: open one, follow or unfollow it, or hide or show it
 Links and the context menu
 Control+Shift+Enter: open the post's link in your web browser. With more than one link, choose which from a list.
 Shift+F10 or the Applications key: a menu of everything you can do with the post you're on, each with its key.
-Control+T: translate the post into English. MastMuffin says "Translating...", then reads the translation and the language it came from. Press Control+T again on the same post to read the translation in a viewer, at your own pace. Translations come from Google Translate's free service, so the words of a post you translate are sent to Google.
+Control+T: translate the post into English. MastMuffin says "Translating...", then reads the translation and the language it came from. Press Control+T again on the same post to read the translation in a viewer, at your own pace. Translations come from Google Translate's free service, or MyMemory's if Google isn't answering, so the words of a post you translate are sent to them.
 
 Audio and YouTube
 Enter: play the post's audio, an MP3 link in it, or its YouTube link (sound only).
@@ -663,15 +667,22 @@ class ViewerDialog(wx.Dialog):
 
 class ComposeDialog(wx.Dialog):
     """A box to type a post in. Enter sends, Shift+Enter is a new line. On an
-    @name, Up and Down Arrows go through matching people and Tab puts one in."""
+    @name, Up and Down Arrows go through matching people and Tab puts one in.
 
-    def __init__(self, parent, prompt, default="", mastodon=None, limit=500, max_media=0):
+    With people (a list of (handle, label)), a list of checkboxes below the
+    box says who the reply goes to, all ticked; untick anyone who should be
+    left out. With people_required, at least one must stay ticked."""
+
+    def __init__(self, parent, prompt, default="", mastodon=None, limit=500, max_media=0,
+                 people=None, people_required=False):
         super().__init__(parent, title=prompt, size=(560, 400),
                          style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
         self.mastodon = mastodon
         self.limit = limit
         self.max_media = max_media
         self.media = []  # (file path, description)
+        self.people = list(people or [])
+        self.people_required = people_required
         self.completion = {'query': None, 'matches': [], 'index': -1}
         label = wx.StaticText(self, label=prompt)
         self.text = wx.TextCtrl(self, value=default, style=wx.TE_MULTILINE)
@@ -681,6 +692,18 @@ class ComposeDialog(wx.Dialog):
         sizer.Add(label, 0, wx.ALL, 8)
         sizer.Add(self.text, 1, wx.EXPAND | wx.LEFT | wx.RIGHT, 8)
         sizer.Add(self.count, 0, wx.ALL, 8)
+        self.people_list = None
+        if self.people:
+            title = "People in this conversation (untick anyone to leave out)"
+            sizer.Add(wx.StaticText(self, label=title), 0, wx.LEFT | wx.RIGHT, 8)
+            self.people_list = wx.CheckListBox(self, choices=[label for _, label in self.people],
+                                               size=(-1, 90))
+            self.people_list.SetName(title)
+            for i in range(len(self.people)):
+                self.people_list.Check(i)
+            self.people_list.SetSelection(0)
+            self.people_list.Bind(wx.EVT_CHECKLISTBOX, self.on_text)
+            sizer.Add(self.people_list, 0, wx.EXPAND | wx.ALL, 8)
         buttons = wx.BoxSizer(wx.HORIZONTAL)
         if max_media:
             sizer.Add(wx.StaticText(self, label="Attachments"), 0, wx.LEFT | wx.RIGHT, 8)
@@ -711,9 +734,18 @@ class ComposeDialog(wx.Dialog):
     def value(self):
         return self.text.GetValue().replace("\r\n", "\n").strip()
 
+    def chosen(self):
+        """The handles still ticked, in order."""
+        if not self.people_list:
+            return []
+        return [handle for i, (handle, _) in enumerate(self.people) if self.people_list.IsChecked(i)]
+
     def send(self):
         if not self.value() and not self.media:
             say("Type something to send first, or press Escape to cancel.")
+            return
+        if self.people_required and not self.chosen():
+            say("Tick at least one person to send it to.")
             return
         self.EndModal(wx.ID_OK)
 
@@ -755,7 +787,9 @@ class ComposeDialog(wx.Dialog):
             say(f"Removed {name}.")
 
     def on_text(self, event):
-        left = self.limit - len(self.text.GetValue().replace("\r\n", "\n"))
+        handles = " ".join(self.chosen())
+        left = (self.limit - len(self.text.GetValue().replace("\r\n", "\n"))
+                - (len(handles) + 1 if handles else 0))  # the @names go in front
         self.count.SetLabel(f"{left} characters left" if left >= 0 else f"{-left} characters too many")
         if event:
             event.Skip()
@@ -1201,8 +1235,7 @@ class MainFrame(wx.Frame):
         return self.newest_at_bottom() and not self.thread_stack
 
     def toggle_order(self):
-        self.settings['newest_at_bottom'] = not self.newest_at_bottom()
-        mastauth.save_settings(self.settings)
+        mastauth.update_setting(self.settings, 'newest_at_bottom', not self.newest_at_bottom())
         self.order_item.Check(self.newest_at_bottom())
         self.update_view()  # the list turns over, staying on the same post, and reads it
         say(("Newest posts at the bottom. " if self.newest_at_bottom() else "Newest posts at the top. ")
@@ -1449,8 +1482,19 @@ class MainFrame(wx.Frame):
     def ask_post(self, prompt):
         """The post box with attachments. (text, [(path, description)]), or
         None if cancelled."""
-        dlg = ComposeDialog(self, prompt, "", self.mastodon, self.limit, self.max_media)
-        result = (dlg.value(), list(dlg.media)) if dlg.ShowModal() == wx.ID_OK else None
+        answer = self.ask_post_to(prompt, [])
+        return answer and answer[:2]
+
+    def ask_post_to(self, prompt, people, required=False):
+        """The post box with a checkbox for each of people (accounts), all
+        ticked. (text, media, [accounts still ticked]), or None if cancelled."""
+        choices = [(get_clean_handle(p), f"{get_display_name(p)}, {get_clean_handle(p)}") for p in people]
+        dlg = ComposeDialog(self, prompt, "", self.mastodon, self.limit, self.max_media,
+                            people=choices, people_required=required)
+        result = None
+        if dlg.ShowModal() == wx.ID_OK:
+            ticked = set(dlg.chosen())
+            result = (dlg.value(), list(dlg.media), [p for p in people if get_clean_handle(p) in ticked])
         dlg.Destroy()
         return result
 
@@ -1536,6 +1580,7 @@ class MainFrame(wx.Frame):
             event.Skip()
             return
         ctrl = mods == wx.MOD_CONTROL
+        key = NUMPAD_NAV.get(key, key)  # keypad arrows (Num Lock off) work like the others
         if key in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER) and mods == wx.MOD_CONTROL | wx.MOD_SHIFT:
             self.acting_on(self.open_link)
             return
@@ -1912,8 +1957,10 @@ class MainFrame(wx.Frame):
                 if self.server_translates is None:
                     self.server_translates = core.server_translates(self.mastodon)
                 translated, language = core.translate_post(self.mastodon, item, self.server_translates)
-            except Exception:
-                say("Could not translate it.")
+            except Exception as e:
+                timing.error(f"Translating failed: {type(e).__name__}: {e}")
+                say("Could not translate it. The translation services aren't answering; "
+                    "try again in a while.")
                 return
             if translated is None:
                 say(f"It's already in {language}.")
@@ -1989,8 +2036,7 @@ class MainFrame(wx.Frame):
         path = dlg.GetPath() if dlg.ShowModal() == wx.ID_OK else None
         dlg.Destroy()
         if path:
-            self.settings['download_folder'] = os.path.dirname(path)
-            mastauth.save_settings(self.settings)
+            mastauth.update_setting(self.settings, 'download_folder', os.path.dirname(path))
         return path
 
     def start_download(self, download, path):
@@ -2068,10 +2114,10 @@ class MainFrame(wx.Frame):
             return
         people = core.get_reply_participants(post, self.my_id)
         names = [p.get('username') or p['acct'] for p in people]
-        answer = self.ask_post(f"Reply to {list_names(names) or 'yourself'}")
+        answer = self.ask_post_to(f"Reply to {list_names(names) or 'yourself'}", people)
         if not answer:
             return
-        text, media = answer
+        text, media, people = answer
         handles = " ".join(get_clean_handle(p) for p in people)
         # A reply to a direct or followers-only post stays that way.
         visibility = post.get('visibility')
@@ -2098,12 +2144,12 @@ class MainFrame(wx.Frame):
         if not recipients:
             say("No one to message.")
             return
-        handles = " ".join(get_clean_handle(p) for p in recipients)
         names = [p.get('username') or p['acct'] for p in recipients]
-        answer = self.ask_post(f"Direct message to {list_names(names)}")
+        answer = self.ask_post_to(f"Direct message to {list_names(names)}", recipients, required=True)
         if not answer:
             return
-        text, media = answer
+        text, media, recipients = answer
+        handles = " ".join(get_clean_handle(p) for p in recipients)
         reply_id = post['id'] if 'content' in post else None
         new_post = self.send_post(f"{handles} {text}".strip(), media, in_reply_to_id=reply_id,
                                   visibility="direct")
