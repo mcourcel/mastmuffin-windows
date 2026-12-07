@@ -304,6 +304,12 @@ def get_audio_url(item):
             return a['href']
     return None
 
+def undescribed_pictures(item):
+    """The post's picture attachments that have no description."""
+    return [m for m in get_target(item).get('media_attachments') or []
+            if m.get('type') == 'image' and not (m.get('description') or "").strip()
+            and (m.get('url') or m.get('remote_url') or m.get('preview_url'))]
+
 YOUTUBE_LINK = re.compile(
     r"https?://(?:www\.|m\.|music\.)?(?:youtube\.com/(?:watch\?|shorts/|live/)|youtu\.be/)\S+", re.I)
 

@@ -70,6 +70,7 @@ Press F1 or H at any time for the full list.
 | Control+Shift+Enter | Open the post's link in your browser |
 | Shift+F10 or Applications | Menu of everything you can do with the post |
 | Control+T | Translate the post into English; again to read it in a viewer |
+| Enter, on a picture with no description | Gemini describes it, in a viewer; Escape closes it |
 | o | Vote in the post's poll, or hear its results |
 | e | Edit your post |
 | Delete | Delete your post |
@@ -97,6 +98,8 @@ Type @ and the start of a name, then Up and Down Arrows go through the people wh
 
 When you reply or send a direct message, Tab from the box to the list of people in the conversation. Everyone starts ticked; arrow to anyone who asked to be left out and press Space to untick them, so their @name isn't added. A direct message needs at least one person ticked. The count of characters left includes the @names that will be added.
 
+New posts, replies and quotes have a "Who can see it" combo box below the box you type in (Alt+W goes straight to it): Public; Quiet public, which anyone can see but is kept out of public timelines; Followers only; or Direct, which only the people mentioned see. A new post starts on the setting from your Mastodon preferences. A reply starts as private as the post you're replying to, or your own setting if that's more private. MastMuffin says which it was sent as, for example "Reply sent to followers only."
+
 To attach pictures, video or sound to a new post, reply, direct message or quote, Tab to "Attach media" (or press Alt+M) and choose the file. MastMuffin then asks for a description of it for people who can't see or hear it. The attachments list shows what's attached, and "Remove attachment" (Alt+R) takes one off. Your server sets how many you can attach, usually 4 pictures, or 1 video or sound.
 
 ## Audio and YouTube
@@ -104,6 +107,12 @@ To attach pictures, video or sound to a new post, reply, direct message or quote
 Press Enter on a post to play its audio attachment, an MP3 link in it, or a YouTube link in it. YouTube takes a few seconds to load; you can keep reading while it does, and MastMuffin says the video's title when it starts. Only the sound is played. Everything plays through Windows' own media player, so nothing extra needs installing.
 
 To keep a copy, press Control+D. The Save box opens with a name filled in: an MP3 link's own name, the video's title for YouTube, or who posted it and when for an attached sound. Change the name or folder if you like and press Enter. You can keep reading while it downloads, and MastMuffin says "Saved" when it's done. The Save box starts in the folder you saved to last, your Downloads folder the first time. If the post you're on has no audio, Control+D downloads whatever is playing. YouTube sound is saved as it comes, usually an .m4a file, which Windows' media player and most others play.
+
+## Describing Pictures
+
+Press Enter on a post with a picture that has no description, and no audio to play. MastMuffin says "Describing the picture", and the description opens in a viewer you can read with speech or braille; Escape closes it. Press Enter again to read it again, or V to see it with the rest of the post. A post with several undescribed pictures gets a description of each.
+
+The descriptions come from Gemini Nano, the AI that Google Chrome downloads to run on your own computer, so you need Google Chrome, on a computer that can run Gemini. MastMuffin starts a hidden copy of Chrome with its own settings, which uses the Gemini that Chrome already downloaded; your own Chrome, its windows and its logins aren't touched. Nothing is sent anywhere: the picture is described on your computer. The first description takes about half a minute while Gemini loads, later ones about 10 seconds; the hidden Chrome closes after five idle minutes, and when you quit MastMuffin. AI descriptions can be wrong, so don't rely on them for anything important.
 
 ## Translating
 
@@ -128,6 +137,8 @@ If you're offline, MastMuffin still opens and shows the posts it saved last time
 ## Files
 
 Your login and saved posts are kept in the MastMuffin folder inside your AppData\Roaming folder (type %APPDATA%\MastMuffin in the Run box to open it). To log out completely, delete config.json there.
+
+The hidden Chrome used for picture descriptions keeps its settings in %LOCALAPPDATA%\MastMuffin\Gemini. Its OptGuideOnDeviceModel folder is a link to Chrome's own copy of Gemini, not a copy.
 
 ## Running From Source
 

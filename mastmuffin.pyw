@@ -23,6 +23,7 @@ import wx
 from mastodon import MastodonError, MastodonUnauthorizedError
 
 import core
+import describe
 import mastauth
 from core import (get_target, get_post_summary, get_display_name, get_clean_handle, person_label,
                   list_names, is_direct, without_hidden)
@@ -40,6 +41,13 @@ SOUNDS_DIR = os.path.join(APP_DIR, "sounds")
 ALERT_SOUNDS = {'post': "new-post.wav", 'mention': "mention.wav", 'dm': "direct-message.wav"}
 FEED_KEYS = {str(i + 1): name for i, name in enumerate(core.FEEDS)}
 NAV_KEYS = (wx.WXK_UP, wx.WXK_DOWN, wx.WXK_PAGEUP, wx.WXK_PAGEDOWN, wx.WXK_HOME, wx.WXK_END)
+# Who can see a post: Mastodon's name for it, and what it's called here.
+VISIBILITIES = [("public", "Public"),
+                ("unlisted", "Quiet public: anyone can see it, but it's kept out of public timelines"),
+                ("private", "Followers only"),
+                ("direct", "Direct: only the people mentioned")]
+VISIBILITY_ORDER = [key for key, _ in VISIBILITIES]  # least to most private
+
 NUMPAD_NAV = {wx.WXK_NUMPAD_UP: wx.WXK_UP, wx.WXK_NUMPAD_DOWN: wx.WXK_DOWN,
               wx.WXK_NUMPAD_PAGEUP: wx.WXK_PAGEUP, wx.WXK_NUMPAD_PAGEDOWN: wx.WXK_PAGEDOWN,
               wx.WXK_NUMPAD_HOME: wx.WXK_HOME, wx.WXK_NUMPAD_END: wx.WXK_END}
@@ -90,6 +98,7 @@ E: edit your post.
 Delete: delete your post, after you confirm.
 In the box where you type: Enter sends, Shift+Enter starts a new line, Escape cancels. Type @ and the start of a name, then Up and Down Arrows go through the people who match, and Tab puts the one you're on into your post.
 When you reply or send a direct message, Tab from the box to the list of people in the conversation. Everyone starts ticked; arrow to anyone who asked to be left out and press Space to untick them, so their @name isn't added. A direct message needs at least one person ticked.
+New posts, replies and quotes have a "Who can see it" combo box below the box you type in (Alt+W goes straight to it): Public; Quiet public, which anyone can see but is kept out of public timelines; Followers only; or Direct, which only the people mentioned see. A new post starts on the setting from your Mastodon preferences. A reply starts as private as the post you're replying to, or your own setting if that's more private. MastMuffin says which it was sent as, for example "Reply sent to followers only."
 Attachments: in the box where you type a new post, reply, direct message or quote, Tab to "Attach media" (or press Alt+M), choose a picture, video or sound, then type a description of it for people who can't see or hear it. The attachments list shows what's attached; "Remove attachment" (Alt+R) takes the selected one off.
 
 Responding
@@ -105,6 +114,9 @@ Links and the context menu
 Control+Shift+Enter: open the post's link in your web browser. With more than one link, choose which from a list.
 Shift+F10 or the Applications key: a menu of everything you can do with the post you're on, each with its key.
 Control+T: translate the post into English. MastMuffin says "Translating...", then reads the translation and the language it came from. Press Control+T again on the same post to read the translation in a viewer, at your own pace. Translations come from Google Translate's free service, or MyMemory's if Google isn't answering, so the words of a post you translate are sent to them.
+
+Pictures
+Enter, on a post with a picture that has no description (and no audio to play): Gemini, the AI that comes with Google Chrome, describes the picture, and the description opens in a viewer you can read with speech or braille. Escape closes it. It all happens on this computer; the picture isn't sent anywhere. The first description takes about half a minute while Gemini loads, later ones about 10 seconds. Press Enter again to read it again; V shows it with the rest of the post. AI descriptions can be wrong.
 
 Audio and YouTube
 Enter: play the post's audio, an MP3 link in it, or its YouTube link (sound only).
@@ -437,6 +449,18 @@ def repack(path):
 PLAYER_TEMP = os.path.join(tempfile.gettempdir(), "MastMuffin")
 
 
+def download_picture(attachment):
+    """(bytes, mime type) of a picture attachment."""
+    import requests
+    url = attachment.get('url') or attachment.get('remote_url') or attachment.get('preview_url')
+    r = requests.get(url, timeout=30, headers={"User-Agent": "MastMuffin"})
+    r.raise_for_status()
+    if len(r.content) > 30_000_000:
+        raise ValueError("picture too big")
+    mime = (r.headers.get("Content-Type") or "").split(";")[0].strip()
+    return r.content, mime if mime.startswith("image/") else "image/jpeg"
+
+
 def clear_player_temp():
     """Remove YouTube sound fetched for playing earlier (not downloads you
     saved: those are wherever you put them)."""
@@ -671,10 +695,13 @@ class ComposeDialog(wx.Dialog):
 
     With people (a list of (handle, label)), a list of checkboxes below the
     box says who the reply goes to, all ticked; untick anyone who should be
-    left out. With people_required, at least one must stay ticked."""
+    left out. With people_required, at least one must stay ticked.
+
+    With visibility (public, unlisted, private or direct), a "Who can see
+    it" combo box starts on that choice."""
 
     def __init__(self, parent, prompt, default="", mastodon=None, limit=500, max_media=0,
-                 people=None, people_required=False):
+                 people=None, people_required=False, visibility=None):
         super().__init__(parent, title=prompt, size=(560, 400),
                          style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
         self.mastodon = mastodon
@@ -692,6 +719,16 @@ class ComposeDialog(wx.Dialog):
         sizer.Add(label, 0, wx.ALL, 8)
         sizer.Add(self.text, 1, wx.EXPAND | wx.LEFT | wx.RIGHT, 8)
         sizer.Add(self.count, 0, wx.ALL, 8)
+        self.audience = None
+        if visibility:
+            row = wx.BoxSizer(wx.HORIZONTAL)
+            row.Add(wx.StaticText(self, label="&Who can see it:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+            self.audience = wx.Choice(self, choices=[label for _, label in VISIBILITIES])
+            self.audience.SetName("Who can see it")
+            keys = [key for key, _ in VISIBILITIES]
+            self.audience.SetSelection(keys.index(visibility) if visibility in keys else 0)
+            row.Add(self.audience, 1)
+            sizer.Add(row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
         self.people_list = None
         if self.people:
             title = "People in this conversation (untick anyone to leave out)"
@@ -734,6 +771,10 @@ class ComposeDialog(wx.Dialog):
     def value(self):
         return self.text.GetValue().replace("\r\n", "\n").strip()
 
+    def visibility(self):
+        """public, unlisted, private or direct; None without the combo box."""
+        return VISIBILITIES[self.audience.GetSelection()][0] if self.audience else None
+
     def chosen(self):
         """The handles still ticked, in order."""
         if not self.people_list:
@@ -746,6 +787,10 @@ class ComposeDialog(wx.Dialog):
             return
         if self.people_required and not self.chosen():
             say("Tick at least one person to send it to.")
+            return
+        if self.visibility() == "direct" and not self.chosen() and "@" not in self.value():
+            say("A direct post goes only to the people it mentions, and this mentions no one. "
+                "Type an @name, or choose who can see it.")
             return
         self.EndModal(wx.ID_OK)
 
@@ -1149,6 +1194,9 @@ class MainFrame(wx.Frame):
         self.ages = {}  # post id -> "posted 3 minutes ago", as last worked out
         self.translations = {}  # post id -> (translation, language name), for Control+T again
         self.server_translates = None  # found out the first time you translate
+        self.describer = describe.Describer()  # Gemini in a hidden Chrome, started when needed
+        self.picture_descriptions = {}  # post id -> [description of each picture], for Enter again
+        self.describing = False
         self.age_timer = wx.Timer(self)
         self.Bind(wx.EVT_TIMER, lambda e: self.refresh_ages(), self.age_timer)
         self.age_timer.Start(60 * 1000)
@@ -1251,8 +1299,14 @@ class MainFrame(wx.Frame):
         self.row = 0
         self.thread_stack = []
         self.home_spot = None
+        self.default_visibility = "public"
         try:
-            self.my_id = mastodon.account_verify_credentials()['id']
+            me = mastodon.account_verify_credentials()
+            self.my_id = me['id']
+            # The "Posting privacy" set in your Mastodon preferences.
+            privacy = (me.get('source') or {}).get('privacy')
+            if privacy in VISIBILITY_ORDER:
+                self.default_visibility = privacy
         except Exception:
             self.my_id = None  # offline: own posts may sound an alert, nothing worse
         core.load_hidden_tags(mastodon)
@@ -1320,6 +1374,7 @@ class MainFrame(wx.Frame):
         self.age_timer.Stop()
         self.stop_session()
         self.player.close()
+        self.describer.close()
         self.Destroy()
 
     def on_live(self, session, feeds, alerts, error):
@@ -1479,24 +1534,44 @@ class MainFrame(wx.Frame):
         dlg.Destroy()
         return text
 
-    def ask_post(self, prompt):
-        """The post box with attachments. (text, [(path, description)]), or
-        None if cancelled."""
-        answer = self.ask_post_to(prompt, [])
-        return answer and answer[:2]
+    def ask_post(self, prompt, visibility=None):
+        """The post box with attachments and, given a visibility to start
+        on, the "Who can see it" choice. (text, [(path, description)],
+        visibility), or None if cancelled."""
+        answer = self.ask_post_to(prompt, [], visibility=visibility)
+        return answer and (answer[0], answer[1], answer[3])
 
-    def ask_post_to(self, prompt, people, required=False):
+    def ask_post_to(self, prompt, people, required=False, visibility=None):
         """The post box with a checkbox for each of people (accounts), all
-        ticked. (text, media, [accounts still ticked]), or None if cancelled."""
+        ticked. (text, media, [accounts still ticked], visibility), or None
+        if cancelled."""
         choices = [(get_clean_handle(p), f"{get_display_name(p)}, {get_clean_handle(p)}") for p in people]
         dlg = ComposeDialog(self, prompt, "", self.mastodon, self.limit, self.max_media,
-                            people=choices, people_required=required)
+                            people=choices, people_required=required, visibility=visibility)
         result = None
         if dlg.ShowModal() == wx.ID_OK:
             ticked = set(dlg.chosen())
-            result = (dlg.value(), list(dlg.media), [p for p in people if get_clean_handle(p) in ticked])
+            result = (dlg.value(), list(dlg.media), [p for p in people if get_clean_handle(p) in ticked],
+                      dlg.visibility())
         dlg.Destroy()
         return result
+
+    def reply_visibility(self, post):
+        """A reply starts as private as the post, or as your usual setting
+        if that's more private, as on Mastodon's website."""
+        theirs, mine = post.get('visibility'), self.default_visibility
+        if theirs not in VISIBILITY_ORDER:
+            return mine
+        return max(theirs, mine, key=VISIBILITY_ORDER.index)
+
+    @staticmethod
+    def feed_for(visibility):
+        return "Direct Messages" if visibility == "direct" else "Sent"
+
+    @staticmethod
+    def sent_to(visibility):
+        return {"unlisted": " quietly", "private": " to followers only",
+                "direct": " as a direct message"}.get(visibility, "")
 
     def send_post(self, text, media, **kwargs):
         """Upload any attachments, then publish. Returns the new post, or
@@ -1812,7 +1887,11 @@ class MainFrame(wx.Frame):
         if not item:
             say("No post to view.")
             return
-        self.view("Post", core.post_view_text(item))
+        text = core.post_view_text(item)
+        post_id = str(get_target(item).get('id'))
+        if post_id in self.picture_descriptions:
+            text += "\n\n" + self.picture_text(post_id)
+        self.view("Post", text)
 
     def show_profile(self):
         item = self.current()
@@ -1875,6 +1954,8 @@ class MainFrame(wx.Frame):
         add("Open link", "Ctrl+Shift+Enter", self.open_link, bool(item and core.get_links(item)))
         add("Play audio or video", "Enter", self.play,
             bool(item and (core.get_audio_url(item) or core.get_youtube_url(item))))
+        add("Describe picture", "Enter", self.describe_pictures,
+            bool(item and core.undescribed_pictures(item)))
         add("Download audio", "Ctrl+D", self.download_audio,
             bool(item and (core.get_audio_url(item) or core.get_youtube_url(item))))
         add("Translate", "Ctrl+T", self.translate, has_post)
@@ -1930,8 +2011,69 @@ class MainFrame(wx.Frame):
         youtube_url = core.get_youtube_url(item)
         if youtube_url:
             self.player.play_youtube(youtube_url)
+        elif core.undescribed_pictures(item):
+            self.describe_pictures()
         else:
-            say("No audio or YouTube link found.")
+            say("No audio, YouTube link or undescribed picture found.")
+
+    # --- Describing pictures ---
+
+    def describe_pictures(self):
+        """Enter on a post whose pictures have no description: Gemini, in
+        Chrome on this computer, describes them, shown in the viewer.
+        Pressed again, the description opens straight away."""
+        item = self.current()
+        pictures = core.undescribed_pictures(item) if item else []
+        if not pictures:
+            say("No pictures without descriptions in this post.")
+            return
+        post_id = str(get_target(item).get('id'))
+        if post_id in self.picture_descriptions:
+            self.view("Picture description", self.picture_text(post_id))
+            return
+        if self.describing:
+            say("Still describing a picture. Wait a moment, then try again.")
+            return
+        self.describing = True
+        what = "the picture" if len(pictures) == 1 else f"the {len(pictures)} pictures"
+        say(f"Describing {what}." + ("" if self.describer.ready else " The first one takes about half a minute."))
+        session = self.session
+
+        def worker():
+            try:
+                descriptions = []
+                for picture in pictures:
+                    data, mime = download_picture(picture)
+                    descriptions.append(self.describer.describe(data, mime) or "No description came back.")
+            except describe.NotAvailable as e:
+                say(str(e))
+                return
+            except Exception as e:
+                timing.error(f"Describing a picture failed: {type(e).__name__}: {e}")
+                say("Could not describe the picture. Try again in a moment.")
+                return
+            finally:
+                self.describing = False
+            wx.CallAfter(self._described, session, post_id, descriptions)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _described(self, session, post_id, descriptions):
+        self.picture_descriptions[post_id] = descriptions
+        if len(self.picture_descriptions) > 100:
+            self.picture_descriptions.pop(next(iter(self.picture_descriptions)))
+        current = self.current()
+        if (session == self.session and current and str(get_target(current).get('id')) == post_id
+                and self.IsActive()):
+            self.view("Picture description", self.picture_text(post_id))
+        else:
+            say("The picture description is ready. Go back to the post and press Enter to read it.")
+
+    def picture_text(self, post_id):
+        descriptions = self.picture_descriptions[post_id]
+        head = "Described by Gemini, in Chrome on this computer. It can be wrong."
+        if len(descriptions) == 1:
+            return f"{head}\n\n{descriptions[0]}"
+        return head + "".join(f"\n\nPicture {i}:\n{text}" for i, text in enumerate(descriptions, 1))
 
     # --- Translating ---
 
@@ -2098,13 +2240,14 @@ class MainFrame(wx.Frame):
                 self.merge_new()
 
     def new_post(self):
-        answer = self.ask_post("New post")
+        answer = self.ask_post("New post", self.default_visibility)
         if not answer:
             return
-        new_post = self.send_post(*answer)
+        text, media, visibility = answer
+        new_post = self.send_post(text, media, visibility=visibility)
         if new_post:
-            self.posted(new_post)
-            say("Published.")
+            self.posted(new_post, self.feed_for(visibility))
+            say("Published" + self.sent_to(visibility) + ".")
 
     def reply(self):
         item = self.current()
@@ -2114,19 +2257,18 @@ class MainFrame(wx.Frame):
             return
         people = core.get_reply_participants(post, self.my_id)
         names = [p.get('username') or p['acct'] for p in people]
-        answer = self.ask_post_to(f"Reply to {list_names(names) or 'yourself'}", people)
+        answer = self.ask_post_to(f"Reply to {list_names(names) or 'yourself'}", people,
+                                  visibility=self.reply_visibility(post))
         if not answer:
             return
-        text, media, people = answer
+        text, media, people, visibility = answer
         handles = " ".join(get_clean_handle(p) for p in people)
-        # A reply to a direct or followers-only post stays that way.
-        visibility = post.get('visibility')
         new_post = self.send_post(f"{handles} {text}".strip(), media, in_reply_to_id=post['id'],
-                                  visibility=visibility if visibility in ("direct", "private") else None)
+                                  visibility=visibility)
         if not new_post:
             return
-        self.posted(new_post, "Direct Messages" if visibility == "direct" else "Sent")
-        say("Reply sent.")
+        self.posted(new_post, self.feed_for(visibility))
+        say("Reply sent" + self.sent_to(visibility) + ".")
         if self.thread_stack:
             self.refresh_thread(item)
 
@@ -2148,7 +2290,7 @@ class MainFrame(wx.Frame):
         answer = self.ask_post_to(f"Direct message to {list_names(names)}", recipients, required=True)
         if not answer:
             return
-        text, media, recipients = answer
+        text, media, recipients, _ = answer
         handles = " ".join(get_clean_handle(p) for p in recipients)
         reply_id = post['id'] if 'content' in post else None
         new_post = self.send_post(f"{handles} {text}".strip(), media, in_reply_to_id=reply_id,
@@ -2175,13 +2317,15 @@ class MainFrame(wx.Frame):
             say(f"{name} doesn't allow quotes of this post.")
             return
         needs_approval = permission == 'manual'
-        answer = self.ask_post(f"Quote {name}" + (", who must approve it" if needs_approval else ""))
+        answer = self.ask_post(f"Quote {name}" + (", who must approve it" if needs_approval else ""),
+                               self.default_visibility)
         if not answer:
             return
-        new_post = self.send_post(*answer, quoted_status_id=post['id'])
+        text, media, visibility = answer
+        new_post = self.send_post(text, media, quoted_status_id=post['id'], visibility=visibility)
         if not new_post:
             return
-        self.posted(new_post)
+        self.posted(new_post, self.feed_for(visibility))
         say(f"Quote published. It shows the post once {name} approves." if needs_approval
             else "Quote published.")
 
