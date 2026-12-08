@@ -39,7 +39,6 @@ APP_NAME = "MastMuffin"
 APP_DIR = os.path.dirname(sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__))
 SOUNDS_DIR = os.path.join(APP_DIR, "sounds")
 ALERT_SOUNDS = {'post': "new-post.wav", 'mention': "mention.wav", 'dm': "direct-message.wav"}
-FEED_KEYS = {str(i + 1): name for i, name in enumerate(core.FEEDS)}
 NAV_KEYS = (wx.WXK_UP, wx.WXK_DOWN, wx.WXK_PAGEUP, wx.WXK_PAGEDOWN, wx.WXK_HOME, wx.WXK_END)
 # Who can see a post: Mastodon's name for it, and what it's called here.
 VISIBILITIES = [("public", "Public"),
@@ -67,6 +66,8 @@ Feeds
 5: Sent
 6: Bookmarks
 7: Favourites
+Alt+Right Arrow: the next feed (after 7, back to 1). Alt+Left Arrow: the one before.
+That's the usual order. Control+Shift+Up Arrow moves the feed you're in one number nearer 1, and Control+Shift+Down Arrow one nearer 7; it swaps places with the feed that was there, and MastMuffin says both. The order is remembered. "Put the feeds back in their usual order" in the MastMuffin menu undoes it.
 8: hashtags you follow. Enter opens one in its own feed. The list also lets you type any hashtag to open, and shows hidden hashtags so you can show them again.
 Each feed except Home is fetched fresh when you open it. Home keeps your place, so when you come back, Up Arrow reads the newer posts (Down Arrow, with newest posts at the bottom).
 Control+R: newest posts at the top or at the bottom. At the top, Down Arrow goes to older posts; at the bottom, Up Arrow does, and Home and End swap too. You stay on the same post, and MastMuffin remembers your choice. Threads always read from the first post at the top.
@@ -1219,6 +1220,9 @@ class MainFrame(wx.Frame):
         help_item = menu.Append(wx.ID_HELP, "&Keys and help\tF1")
         self.order_item = menu.AppendCheckItem(wx.ID_ANY, "&Newest posts at the bottom\tCtrl+R")
         self.order_item.Check(self.newest_at_bottom())
+        self.reset_order_item = menu.Append(wx.ID_ANY, "Put the &feeds back in their usual order")
+        self.reset_order_item.Enable(self.feed_order() != core.FEEDS)
+        self.Bind(wx.EVT_MENU, lambda e: self.acting_on(self.reset_feed_order), self.reset_order_item)
         download_item = menu.Append(wx.ID_ANY, "&Download audio...\tCtrl+D")
         self.Bind(wx.EVT_MENU, lambda e: self.acting_on(self.download_audio), download_item)
         translate_item = menu.Append(wx.ID_ANY, "&Translate post\tCtrl+T")
@@ -1281,6 +1285,51 @@ class MainFrame(wx.Frame):
         """True when the feed on screen runs oldest to newest. Threads always
         read in conversation order, first post at the top."""
         return self.newest_at_bottom() and not self.thread_stack
+
+    # The feeds on keys 1 to 7. Control+Shift+Up Arrow moves the feed you're
+    # in one place nearer 1, Control+Shift+Down Arrow nearer 7, swapping with
+    # the feed that was there. Kept in settings.json.
+    def feed_order(self):
+        order = self.settings.get('feed_order')
+        if isinstance(order, list) and sorted(order) == sorted(core.FEEDS):
+            return list(order)
+        return list(core.FEEDS)
+
+    def move_feed(self, step):
+        if self.thread_stack:
+            say("Close this first with Escape, then move the feed.")
+            return
+        order = self.feed_order()
+        if self.feed_name not in order:
+            say("Only feeds 1 to 7 can be moved. Open one with its number first.")
+            return
+        i = order.index(self.feed_name)
+        j = i + step
+        if not 0 <= j < len(order):
+            say(f"{self.feed_name} is already {i + 1}.")
+            return
+        order[i], order[j] = order[j], order[i]
+        mastauth.update_setting(self.settings, 'feed_order', order)
+        self.reset_order_item.Enable(True)
+        say(f"{self.feed_name} is now {j + 1}. {order[i]} is {i + 1}.")
+
+    def next_feed(self, step):
+        """Alt+Right Arrow: the next feed in your order (after 7, back to 1).
+        Alt+Left Arrow: the one before. From a thread, from the feed it was
+        opened in; from a hashtag, Right goes to 1 and Left to 7."""
+        order = self.feed_order()
+        here = self.thread_stack[0]['feed'] if self.thread_stack else self.feed_name
+        if here in order:
+            target = order[(order.index(here) + step) % len(order)]
+        else:
+            target = order[0] if step > 0 else order[-1]
+        self.open_feed(target)
+
+    def reset_feed_order(self):
+        mastauth.update_setting(self.settings, 'feed_order', list(core.FEEDS))
+        self.reset_order_item.Enable(False)
+        say("Feeds back in their usual order: " +
+            ", ".join(f"{i} {name}" for i, name in enumerate(core.FEEDS, 1)) + ".")
 
     def toggle_order(self):
         mastauth.update_setting(self.settings, 'newest_at_bottom', not self.newest_at_bottom())
@@ -1651,6 +1700,10 @@ class MainFrame(wx.Frame):
     def _on_key(self, event):
         key = event.GetKeyCode()
         mods = event.GetModifiers()
+        if mods == wx.MOD_ALT and key in (wx.WXK_LEFT, wx.WXK_RIGHT, wx.WXK_NUMPAD_LEFT, wx.WXK_NUMPAD_RIGHT):
+            step = -1 if key in (wx.WXK_LEFT, wx.WXK_NUMPAD_LEFT) else 1
+            self.acting_on(lambda: self.next_feed(step))
+            return
         if mods & (wx.MOD_ALT | wx.MOD_META):
             event.Skip()
             return
@@ -1661,6 +1714,10 @@ class MainFrame(wx.Frame):
             return
         if key == wx.WXK_WINDOWS_MENU or (key == wx.WXK_F10 and mods == wx.MOD_SHIFT):
             self.context_menu()
+            return
+
+        if key in (wx.WXK_UP, wx.WXK_DOWN) and mods == wx.MOD_CONTROL | wx.MOD_SHIFT:
+            self.acting_on(lambda: self.move_feed(-1 if key == wx.WXK_UP else 1))
             return
 
         if key in NAV_KEYS and (mods == wx.MOD_NONE or (ctrl and key in (wx.WXK_HOME, wx.WXK_END))):
@@ -1684,8 +1741,8 @@ class MainFrame(wx.Frame):
             event.Skip()
             return
         ch = chr(uc).lower()
-        if ch in FEED_KEYS and mods == wx.MOD_NONE:
-            self.acting_on(lambda: self.open_feed(FEED_KEYS[ch]))
+        if ch in "1234567" and mods == wx.MOD_NONE:
+            self.acting_on(lambda: self.open_feed(self.feed_order()[int(ch) - 1]))
         elif ch == '8' and mods == wx.MOD_NONE:
             self.acting_on(self.hashtag_menu)
         else:

@@ -37,6 +37,10 @@ Press a number to open a feed:
 - 7: Favourites
 - 8: Hashtags you follow, each in its own feed
 
+Alt+Right Arrow goes to the next feed, and Alt+Left Arrow to the one before, in your order. After the last one, 7, Alt+Right Arrow goes back round to 1, and before 1, Alt+Left Arrow goes to 7. From a thread, it goes from the feed you opened the thread in.
+
+That's the usual order, and you can change it. Open a feed, then press Control+Shift+Up Arrow to move it one number nearer 1, or Control+Shift+Down Arrow to move it one number nearer 7. It swaps places with the feed that was there, and MastMuffin says both, for example "Direct Messages is now 3. Mentions is 4." Press it again to move the feed further. MastMuffin remembers the order; "Put the feeds back in their usual order" in the MastMuffin menu undoes it.
+
 Every feed except Home is fetched fresh when you open it. Home is kept up to date live, and remembers your place: when you come back, you land on the post you were reading, and MastMuffin tells you how many newer posts arrived, for example "Home loaded. 3 newer posts above." Press Up Arrow to read them.
 
 ### Newest at the Top or Bottom
@@ -49,7 +53,9 @@ Press F1 or H at any time for the full list.
 
 | Key | What it does |
 | --- | --- |
-| 1 to 7 | Home, Notifications, Mentions, Direct Messages, Sent, Bookmarks, Favourites |
+| 1 to 7 | Home, Notifications, Mentions, Direct Messages, Sent, Bookmarks, Favourites (the usual order) |
+| Alt+Left and Right Arrows | The feed before or after the one you're in |
+| Control+Shift+Up and Down Arrows | Move the feed you're in one number nearer 1, or nearer 7 |
 | 8 | Hashtags you follow; open any hashtag; show hidden ones again |
 | a | Hashtags in the post: open, follow or unfollow, hide or show |
 | Up and Down Arrows | Previous and next post; Down on the last post loads older ones |
