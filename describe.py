@@ -1,8 +1,10 @@
 """
 Picture descriptions from Gemini Nano, the AI model Google Chrome downloads to
 run on this computer. Nothing is sent anywhere: MastMuffin starts a hidden
-copy of Chrome with its own settings folder, which borrows the model your
-Chrome already downloaded, and asks it through Chrome's Prompt API.
+copy of Chrome with its own settings folder and asks it through Chrome's
+Prompt API. The model is that copy's own, fetched by download(), or borrowed
+from your Chrome if it has one. (Your Chrome deletes its model after about a
+month without using it, and doesn't notice our borrowing.)
 
 Describer().describe(image bytes, mime type) gives the text; it blocks for a
 few seconds (about half a minute the first time, while the model loads), so
@@ -28,6 +30,7 @@ MODEL_DIR = "OptGuideOnDeviceModel"
 PROFILE = os.path.join(LOCAL, "MastMuffin", "Gemini")
 PAGE_URL = "https://mastmuffin.invalid/"  # never fetched: Chrome is told to answer it itself
 IDLE_SECONDS = 5 * 60
+STALL_SECONDS = 10 * 60  # a download that hasn't moved for this long has failed
 FEATURES = ("OptimizationGuideOnDeviceModel:BypassPerfRequirement/true,"
             "AIPromptAPI,AIPromptAPIMultimodalInput")
 
@@ -40,6 +43,23 @@ INSTRUCTIONS = ("You describe pictures for people who can't see them. Start with
 class NotAvailable(Exception):
     """Chrome, or its Gemini model, isn't on this computer. The message
     says so in words to read out."""
+
+
+class DownloadNeeded(NotAvailable):
+    """The model can run here but has to be downloaded first."""
+
+
+class Stopped(Exception):
+    """close() was called during a download."""
+
+
+def has_model(folder):
+    """True if a Chrome settings folder has the model in it."""
+    try:
+        return any(os.path.isfile(os.path.join(folder, MODEL_DIR, v, "weights.bin"))
+                   for v in os.listdir(os.path.join(folder, MODEL_DIR)))
+    except OSError:
+        return False
 
 
 def find_chrome():
@@ -80,6 +100,8 @@ class Describer:
         self.ws = None
         self.next_id = 0
         self.idle_timer = None
+        self.stopping = threading.Event()
+        self.progress = None  # percent downloaded, during download()
 
     @property
     def ready(self):
@@ -148,18 +170,16 @@ class Describer:
     # --- starting and stopping ---
 
     def _prepare_profile(self):
-        model = os.path.join(CHROME_DATA, MODEL_DIR)
-        if not os.path.isdir(model) or not any(
-                os.path.isfile(os.path.join(model, v, "weights.bin")) for v in os.listdir(model)):
-            raise NotAvailable("Chrome's built-in Gemini isn't on this computer. It comes with "
-                               "Google Chrome on computers that can run it, and Chrome downloads "
-                               "it the first time a website or Chrome feature needs it.")
         os.makedirs(PROFILE, exist_ok=True)
         link = os.path.join(PROFILE, MODEL_DIR)
-        if not os.path.exists(link):
+        if os.path.isjunction(link) and not has_model(PROFILE):
+            os.rmdir(link)  # only the link: your Chrome has deleted its model
+        if not os.path.exists(link) and has_model(CHROME_DATA):
             # A junction: the model is used where Chrome keeps it, not copied.
-            subprocess.run(["cmd", "/c", "mklink", "/J", link, model], check=True,
-                           capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+            subprocess.run(["cmd", "/c", "mklink", "/J", link, os.path.join(CHROME_DATA, MODEL_DIR)],
+                           check=True, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        if not os.path.isjunction(link):
+            return  # our own model, with our own notes on it
         # Chrome's notes on the model (its version, whether it suits this
         # computer), so the hidden copy uses it without checking again.
         try:
@@ -235,24 +255,76 @@ class Describer:
         self._call("Fetch.disable")
         status = self._evaluate("""(async () => {
             if (typeof LanguageModel === 'undefined') return 'no api';
-            const options = {expectedInputs: [{type: 'image'}, {type: 'text'}],
-                             expectedOutputs: [{type: 'text', languages: ['en']}]};
+            window.options = {expectedInputs: [{type: 'image'}, {type: 'text'}],
+                              expectedOutputs: [{type: 'text', languages: ['en']}]};
             const status = await LanguageModel.availability(options);
+            options.initialPrompts = [{role: 'system', content: %s}];
             if (status !== 'available') return status;
-            window.base = await LanguageModel.create({...options,
-                initialPrompts: [{role: 'system', content: %s}]});
+            window.base = await LanguageModel.create(options);
             return 'ready';
         })()""" % json.dumps(INSTRUCTIONS), timeout=180)
         self._hide_windows()
+        if status in ("downloadable", "downloading"):
+            raise DownloadNeeded("Gemini has to be downloaded before it can describe pictures.")
         if status != "ready":
             raise NotAvailable("Chrome's built-in Gemini can't describe pictures on this computer "
                                f"right now (Chrome says: {status}). Updating Chrome may help.")
 
-    def close(self):
+    def download(self, on_progress=lambda percent: None):
+        """Have the hidden Chrome download the model, then load it. Blocks
+        until done, calling on_progress with each new whole percent."""
         with self.lock:
-            self._close()
+            if self.idle_timer:
+                self.idle_timer.cancel()
+            self.progress = 0
+            try:
+                self._close()
+                try:
+                    self._start()
+                    return  # already there
+                except DownloadNeeded:
+                    pass
+                # Chrome only starts a download for a page the user has
+                # just acted on, hence userGesture.
+                self._call("Runtime.evaluate", userGesture=True, expression="""
+                    window.got = {status: 'downloading', loaded: 0};
+                    LanguageModel.create({...options, monitor(m) {
+                        m.addEventListener('downloadprogress', e => { got.loaded = e.loaded; });
+                    }}).then(session => { window.base = session; got.status = 'ready'; },
+                             error => { got.status = String(error); }); 0""")
+                loaded, moved = 0, time.monotonic()
+                while True:
+                    if self.stopping.wait(1):
+                        raise Stopped()
+                    got = self._evaluate("({...got})", timeout=180)
+                    if got["status"] == "ready":
+                        return
+                    if got["status"] != "downloading":
+                        raise RuntimeError(got["status"])
+                    if got["loaded"] != loaded:
+                        loaded, moved = got["loaded"], time.monotonic()
+                        if int(loaded * 100) > self.progress:
+                            self.progress = int(loaded * 100)
+                            on_progress(self.progress)
+                    elif time.monotonic() - moved > STALL_SECONDS:
+                        raise TimeoutError("the download stopped moving")
+            except BaseException:
+                self._close()
+                raise
+            finally:
+                self.progress = None
+                if self.ws:
+                    self._hide_windows()
+                    self._start_idle_timer()
 
-    def _close(self):
+    def close(self):
+        self.stopping.set()  # don't wait for a download
+        with self.lock:
+            self._close(wait=False)
+
+    def _close(self, wait=True):
+        """Close the hidden Chrome, and wait for it to go: one started while
+        the last is still closing would be handed to it, and die with it."""
         if self.idle_timer:
             self.idle_timer.cancel()
             self.idle_timer = None
@@ -268,6 +340,16 @@ class Describer:
             except Exception:
                 pass
             self.port = None
+            # Chrome keeps this file for as long as it's using the folder.
+            in_use = os.path.join(PROFILE, "lockfile")
+            deadline = time.monotonic() + 10
+            while wait and os.path.exists(in_use) and time.monotonic() < deadline:
+                time.sleep(0.1)
+
+    def _start_idle_timer(self):
+        self.idle_timer = threading.Timer(IDLE_SECONDS, self._idle)
+        self.idle_timer.daemon = True
+        self.idle_timer.start()
 
     def _idle(self):
         if self.lock.acquire(blocking=False):
@@ -312,15 +394,17 @@ class Describer:
                 if self.port:
                     self._hide_windows()
                 if self.ws:
-                    self.idle_timer = threading.Timer(IDLE_SECONDS, self._idle)
-                    self.idle_timer.daemon = True
-                    self.idle_timer.start()
+                    self._start_idle_timer()
 
 
 if __name__ == "__main__":
     import sys
     d = Describer()
     try:
+        if sys.argv[1:] == ["--download"]:
+            d.download(lambda percent: print(f"{percent} percent", flush=True))
+            print("Gemini is ready.")
+            sys.exit()
         for path in sys.argv[1:]:
             start = time.monotonic()
             with open(path, "rb") as f:

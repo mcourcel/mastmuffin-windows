@@ -4,6 +4,7 @@
 import os
 
 import prism
+import wx
 from PyInstaller.utils.hooks import collect_submodules
 
 # Prism looks for prism.dll, and its Python glue _prism_cffi.pyd, in
@@ -12,12 +13,15 @@ native = os.path.join(os.path.dirname(prism.__file__), "_native")
 speech_libs = [(os.path.join(native, name), os.path.join("prism", "_native"))
                for name in os.listdir(native) if name.endswith((".dll", ".pyd"))]
 
+# The web view that plays Suno songs needs this beside the exe.
+web_view = [(os.path.join(os.path.dirname(wx.__file__), "WebView2Loader.dll"), ".")]
+
 a = Analysis(
     ["mastmuffin.pyw"],
     pathex=[],
-    binaries=[],
+    binaries=web_view,
     datas=speech_libs + [("sounds", "sounds"), ("README.md", ".")],
-    hiddenimports=["prism", "prism.core", "prism.lib", "_cffi_backend", "wx.media"]
+    hiddenimports=["prism", "prism.core", "prism.lib", "_cffi_backend", "wx.media", "wx.html2"]
                   + collect_submodules("yt_dlp"),
     hookspath=[],
     hooksconfig={},

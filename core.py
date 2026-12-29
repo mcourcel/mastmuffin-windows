@@ -304,23 +304,36 @@ def get_audio_url(item):
             return a['href']
     return None
 
+def get_pictures(item):
+    """The post's picture attachments."""
+    return [m for m in get_target(item).get('media_attachments') or []
+            if m.get('type') == 'image'
+            and (m.get('url') or m.get('remote_url') or m.get('preview_url'))]
+
 def undescribed_pictures(item):
     """The post's picture attachments that have no description."""
-    return [m for m in get_target(item).get('media_attachments') or []
-            if m.get('type') == 'image' and not (m.get('description') or "").strip()
-            and (m.get('url') or m.get('remote_url') or m.get('preview_url'))]
+    return [m for m in get_pictures(item) if not (m.get('description') or "").strip()]
 
 YOUTUBE_LINK = re.compile(
     r"https?://(?:www\.|m\.|music\.)?(?:youtube\.com/(?:watch\?|shorts/|live/)|youtu\.be/)\S+", re.I)
 
 def get_youtube_url(item):
+    return find_link(item, YOUTUBE_LINK)
+
+SUNO_LINK = re.compile(r"https?://(?:www\.|app\.)?suno\.(?:com|ai)/(?:song|embed|s)/[\w-]+", re.I)
+
+def get_suno_url(item):
+    return find_link(item, SUNO_LINK)
+
+def find_link(item, pattern):
+    """The first link in the post, or its link preview, that fits."""
     target = get_target(item)
     links = [a['href'] for a in BeautifulSoup(target.get('content') or '', "html.parser").find_all('a', href=True)]
     card = target.get('card') or {}
     if card.get('url'):
         links.append(card['url'])
     for link in links:
-        if YOUTUBE_LINK.match(link):
+        if pattern.match(link):
             return link
     return None
 
@@ -982,6 +995,17 @@ def fetch_older(mastodon, db, feed_name, last_id, my_id=None):
     if older:
         db.save_posts(feed_name, older)
     return without_hidden(feed_name, older)
+
+
+# --- One person's posts ---
+
+def fetch_person_posts(mastodon, account_id, max_id=None):
+    """Someone's posts, boosts and replies, newest first, as Mastodon shows
+    them on their profile. With max_id, the ones older than that post. Not
+    saved: they're fetched fresh each time."""
+    if max_id:
+        return list(mastodon.account_statuses(account_id, max_id=max_id, limit=20))
+    return list(mastodon.account_statuses(account_id, limit=20))
 
 
 # --- Threads ---

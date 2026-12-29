@@ -2,7 +2,7 @@
 
 Ported from MastMuffin for the BTSpeak. Read your Home feed, notifications,
 mentions and direct messages, follow threads, post, reply, boost, favourite
-and bookmark, and play audio and YouTube links. Posts are spoken through the
+and bookmark, and play audio, YouTube and Suno links. Posts are spoken through the
 running screen reader (JAWS, NVDA, ...) with Prism, and new posts arrive live
 with a short sound. F1 lists the keys.
 
@@ -23,6 +23,7 @@ import wx
 from mastodon import MastodonError, MastodonUnauthorizedError
 
 import core
+import suno
 import describe
 import mastauth
 from core import (get_target, get_post_summary, get_display_name, get_clean_handle, person_label,
@@ -52,6 +53,7 @@ NUMPAD_NAV = {wx.WXK_NUMPAD_UP: wx.WXK_UP, wx.WXK_NUMPAD_DOWN: wx.WXK_DOWN,
               wx.WXK_NUMPAD_HOME: wx.WXK_HOME, wx.WXK_NUMPAD_END: wx.WXK_END}
 MEDIA_WILDCARD = ("Pictures, video and sound|*.jpg;*.jpeg;*.png;*.gif;*.webp;*.heic;*.avif;*.mp4;*.mov;*.webm;"
                   "*.m4v;*.mp3;*.m4a;*.ogg;*.oga;*.opus;*.wav;*.flac;*.aac|All files|*.*")
+PICTURE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".avif", ".bmp")
 YOUTUBE_AUDIO_FORMAT ="bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best"
 
 HELP_TEXT = """MastMuffin keys
@@ -66,7 +68,7 @@ Feeds
 5: Sent
 6: Bookmarks
 7: Favourites
-Alt+Right Arrow: the next feed (after 7, back to 1). Alt+Left Arrow: the one before.
+Tab or Alt+Right Arrow: the next feed (after 7, back to 1). Shift+Tab or Alt+Left Arrow: the one before.
 That's the usual order. Control+Shift+Up Arrow moves the feed you're in one number nearer 1, and Control+Shift+Down Arrow one nearer 7; it swaps places with the feed that was there, and MastMuffin says both. The order is remembered. "Put the feeds back in their usual order" in the MastMuffin menu undoes it.
 8: hashtags you follow. Enter opens one in its own feed. The list also lets you type any hashtag to open, and shows hidden hashtags so you can show them again.
 Each feed except Home is fetched fresh when you open it. Home keeps your place, so when you come back, Up Arrow reads the newer posts (Down Arrow, with newest posts at the bottom).
@@ -82,11 +84,12 @@ C: read the current post again.
 W: where you are, for example "Home, 4 of 20".
 V: read the whole post in a viewer, with who and when, links, polls and image descriptions. Escape comes back.
 I: profile of the post's author, and whether you follow each other.
+U: the posts of the post's author, newest first, as their own feed: their posts, boosts and replies. Moving past the oldest loads older ones. If the post has more than one person in it (a boost, or people mentioned), a list of them comes up: arrow to the one you want and press Enter. Below the list is a box where you can type anyone's handle instead, such as @name@server. Shift+U always shows the list and the box, even on a post with only one person. Escape goes back to where you were.
 
 Threads
 T: open the thread of the post: the whole conversation, from the first post to the latest reply.
 G in a thread: fetch it again for new replies.
-Escape: close the thread and go back to where you were.
+Escape or Backspace: close the thread and go back to where you were.
 
 Posting
 N: new post.
@@ -117,16 +120,17 @@ Shift+F10 or the Applications key: a menu of everything you can do with the post
 Control+T: translate the post into English. MastMuffin says "Translating...", then reads the translation and the language it came from. Press Control+T again on the same post to read the translation in a viewer, at your own pace. Translations come from Google Translate's free service, or MyMemory's if Google isn't answering, so the words of a post you translate are sent to them.
 
 Pictures
-Enter, on a post with a picture that has no description (and no audio to play): Gemini, the AI that comes with Google Chrome, describes the picture, and the description opens in a viewer you can read with speech or braille. Escape closes it. It all happens on this computer; the picture isn't sent anywhere. The first description takes about half a minute while Gemini loads, later ones about 10 seconds. Press Enter again to read it again; V shows it with the rest of the post. AI descriptions can be wrong.
+Enter, on a post with a picture that has no description (and no audio to play): Gemini, the AI that comes with Google Chrome, describes the picture, and the description opens in a viewer you can read with speech or braille. Escape closes it. It all happens on this computer; the picture isn't sent anywhere. The first description takes about half a minute while Gemini loads, later ones about 10 seconds. If Gemini isn't on this computer, MastMuffin offers to download it, and says how far it's got every 10 percent; Enter on a picture says it at any time. Press Enter again to read it again; V shows it with the rest of the post. AI descriptions can be wrong.
+Control+D, on a post with a picture: download the picture to a file. A Save box lets you choose the name and folder. If the post has more than one picture, or audio too, a list asks what to download; "All pictures" saves every one to a folder you choose.
 
-Audio and YouTube
-Enter: play the post's audio, an MP3 link in it, or its YouTube link (sound only).
+Audio, YouTube and Suno
+Enter: play the post's audio, an MP3 link in it, its YouTube link (sound only), or its Suno song.
 Space: pause or resume.
 S: stop.
 M: what's playing, and how far through it is.
 Left and Right brackets: back or forward 10 seconds.
 Minus and Equals: volume down or up.
-Control+D: download the post's audio, or its YouTube link's sound, to a file. A Save box lets you choose the name and folder; it starts in the folder you saved to last. With no audio in the post, it downloads what's playing. You can keep reading while it downloads, and MastMuffin says when it's saved.
+Control+D: download the post's audio, or its YouTube link's sound, to a file. A Save box lets you choose the name and folder; it starts in the folder you saved to last. With no audio in the post, it downloads what's playing. Suno songs can't be downloaded. You can keep reading while it downloads, and MastMuffin says when it's saved.
 
 Other
 G: refresh the current feed.
@@ -378,6 +382,32 @@ def audio_file_name(item, url):
     return safe_file_name(f"{who} {when}") + ext
 
 
+def picture_url(attachment):
+    return attachment.get('url') or attachment.get('remote_url') or attachment.get('preview_url')
+
+
+def picture_file_name(item, attachment, number=None):
+    """A name to offer for a post's picture: who posted it and when, plus
+    its number if the post has more than one."""
+    ext = os.path.splitext(urlparse(picture_url(attachment)).path)[1].lower()
+    if ext not in PICTURE_EXTENSIONS:
+        ext = ".jpg"
+    post = get_target(item)
+    who = get_display_name(post.get('account') or {})
+    when = str(post.get('created_at') or "")[:10]
+    return safe_file_name(f"{who} {when} picture" + (f" {number}" if number else "")) + ext
+
+
+def unused_path(path):
+    """path, or if there's already a file there, path with (2), (3)... added."""
+    base, ext = os.path.splitext(path)
+    n = 2
+    while os.path.exists(path):
+        path = f"{base} ({n}){ext}"
+        n += 1
+    return path
+
+
 def download_file(url, path):
     """Download url to path. It goes to a .part file first, so a download
     that fails part way never leaves half a file under your name."""
@@ -453,8 +483,7 @@ PLAYER_TEMP = os.path.join(tempfile.gettempdir(), "MastMuffin")
 def download_picture(attachment):
     """(bytes, mime type) of a picture attachment."""
     import requests
-    url = attachment.get('url') or attachment.get('remote_url') or attachment.get('preview_url')
-    r = requests.get(url, timeout=30, headers={"User-Agent": "MastMuffin"})
+    r = requests.get(picture_url(attachment), timeout=30, headers={"User-Agent": "MastMuffin"})
     r.raise_for_status()
     if len(r.content) > 30_000_000:
         raise ValueError("picture too big")
@@ -483,11 +512,15 @@ class Player:
     def __init__(self, frame):
         self.frame = frame
         self.ctrl = None
+        self.suno = None      # plays Suno songs; made the first time it's needed
+        self.active = None    # whichever of the two was asked to play last
+        self.level = None     # the volume you've chosen, for both
         self.title = ""
         self.announce = None
         self.loading = 0  # bumped for each request, so a slow lookup can't override a newer one
         # What was last asked to play, for Control+D: ('audio', url, name)
-        # or ('youtube', page url, None).
+        # ('youtube', page url, None), or
+        # ('suno', page url, None), which can't be downloaded.
         self.source = None
         self.fallback = None
         self.ticket = 0
@@ -521,6 +554,11 @@ class Player:
             say(f"Could not start the media player. {e}")
             return
         ctrl.Stop()
+        if self.suno is not None:
+            self.suno.Stop()
+        self.active = ctrl
+        if self.level is not None:
+            ctrl.SetVolume(self.level)
         self.title, self.announce, self.fallback = title, announce, fallback
         self.ticket = self.loading
         self.started_at = time.monotonic()
@@ -531,7 +569,8 @@ class Player:
         wx.CallLater(250, self._watch, self.ticket)
 
     def _loaded(self, event):
-        self.ctrl.Play()
+        if self.active is self.ctrl:
+            self.ctrl.Play()
 
     def _watch(self, ticket):
         """Wait until the sound has really started, then say so. Windows'
@@ -602,20 +641,78 @@ class Player:
                 wx.CallAfter(self.play, path, title, f"Playing {title}.")
         threading.Thread(target=worker, daemon=True).start()
 
+    # How long Suno's page gets to load and start.
+    SUNO_WAIT = 25.0
+
+    def play_suno(self, url):
+        """Play a Suno song through Suno's own player, kept out of sight."""
+        self.source = ('suno', url, None)
+        self.loading += 1
+        ticket = self.loading
+        say("Loading song...")
+
+        def worker():
+            try:
+                song = suno.song_id(url)
+            except Exception as e:
+                timing.log(f"  Suno link not found: {e!r}")
+                wx.CallAfter(self._suno_failed, ticket)
+                return
+            wx.CallAfter(self._start_suno, song, ticket)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _start_suno(self, song, ticket):
+        if ticket != self.loading:
+            return
+        import wx.media
+        self.media = wx.media
+        try:
+            if self.suno is None:
+                self.suno = suno.SunoControl(self.frame)
+        except Exception as e:
+            say(f"Could not start Suno's player. {e} Control+Shift+Enter opens the song in your browser.")
+            return
+        if self.ctrl is not None:
+            self.ctrl.Stop()
+        self.active = self.suno
+        if self.level is not None:
+            self.suno.volume = self.level
+        self.title = "the song"
+        self.suno.load(song)
+        self.started_at = time.monotonic()
+        wx.CallLater(250, self._watch_suno, ticket)
+
+    def _watch_suno(self, ticket):
+        if ticket != self.loading or self.active is not self.suno:
+            return
+        if self.suno.started:
+            self.title = self.suno.title
+            announcer.disturb()
+            say(f"Playing {self.title}.")
+        elif time.monotonic() - self.started_at > self.SUNO_WAIT:
+            self.suno.Stop()
+            self._suno_failed(ticket)
+        else:
+            wx.CallLater(250, self._watch_suno, ticket)
+
+    def _suno_failed(self, ticket):
+        if ticket == self.loading:
+            say("Could not play the song. Control+Shift+Enter opens it in your browser.")
+
     def _state(self):
-        if self.ctrl is None:
+        if self.active is None:
             return None
-        return self.ctrl.GetState()
+        return self.active.GetState()
 
     def toggle_pause(self):
         state = self._state()
         if state is None:
             say("Nothing is playing.")
         elif state == self.media.MEDIASTATE_PLAYING:
-            self.ctrl.Pause()
+            self.active.Pause()
             say("Paused.")
         elif state == self.media.MEDIASTATE_PAUSED:
-            self.ctrl.Play()
+            self.active.Play()
             say("Playing.")
         else:
             say("Nothing is playing.")
@@ -624,7 +721,10 @@ class Player:
         state = self._state()
         self.loading += 1
         if state is not None and state != self.media.MEDIASTATE_STOPPED:
-            self.ctrl.Stop()
+            self.active.Stop()
+            say("Stopped.")
+        elif self.suno is not None and self.active is self.suno and self.suno.path:
+            self.suno.Stop()   # still loading
             say("Stopped.")
         else:
             say("Nothing is playing.")
@@ -634,19 +734,20 @@ class Player:
         if state is None or state == self.media.MEDIASTATE_STOPPED:
             say("Nothing is playing.")
             return
-        length = self.ctrl.Length()
-        pos = max(0, self.ctrl.Tell() + seconds * 1000)
+        length = self.active.Length()
+        pos = max(0, self.active.Tell() + seconds * 1000)
         if length > 0:
             pos = min(pos, length - 500)
-        self.ctrl.Seek(pos)
+        self.active.Seek(pos)
         say(clock(pos))
 
     def volume(self, step):
-        if self.ctrl is None:
+        if self.active is None:
             say("Nothing is playing.")
             return
-        vol = min(1.0, max(0.0, round(self.ctrl.GetVolume() + step, 2)))
-        self.ctrl.SetVolume(vol)
+        vol = min(1.0, max(0.0, round(self.active.GetVolume() + step, 2)))
+        self.level = vol
+        self.active.SetVolume(vol)
         say(f"Volume {int(vol * 100)} percent.")
 
     def status(self):
@@ -655,11 +756,14 @@ class Player:
             say("Nothing is playing.")
             return
         word = "Paused" if state == self.media.MEDIASTATE_PAUSED else "Playing"
-        length = self.ctrl.Length()
-        where = f"{clock(self.ctrl.Tell())} of {clock(length)}" if length > 0 else clock(self.ctrl.Tell())
+        length, at = self.active.Length(), self.active.Tell()
+        where = f"{clock(at)} of {clock(length)}" if length > 0 else clock(at)
         say(f"{word} {self.title}, {where}.")
 
     def close(self):
+        self.loading += 1
+        if self.suno is not None:
+            self.suno.Stop()
         if self.ctrl is not None:
             try:
                 self.ctrl.Stop()
@@ -998,6 +1102,62 @@ class PollDialog(wx.Dialog):
         self.EndModal(wx.ID_OK)
 
 
+class PersonDialog(wx.Dialog):
+    """Whose posts to read: a list of the people in a post, and below it a
+    box to type anyone's handle instead. Enter in either opens. Returns
+    with person() (an account from the list) or handle() (what was typed)."""
+
+    def __init__(self, parent, people):
+        super().__init__(parent, title="Whose posts", style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
+        self.people = list(people)
+        sizer = wx.BoxSizer(wx.VERTICAL)
+        self.list = None
+        if self.people:
+            sizer.Add(wx.StaticText(self, label="&People in this post"), 0, wx.LEFT | wx.RIGHT | wx.TOP, 10)
+            self.list = wx.ListBox(self, choices=[person_label(p) for p in self.people], size=(420, 120))
+            self.list.SetName("People in this post")
+            self.list.SetSelection(0)
+            sizer.Add(self.list, 1, wx.EXPAND | wx.ALL, 10)
+        sizer.Add(wx.StaticText(self, label="Or type a &handle, such as @name@server"),
+                  0, wx.LEFT | wx.RIGHT | wx.TOP, 10)
+        self.box = wx.TextCtrl(self, size=(420, -1))
+        self.box.SetName("Or type a handle, such as @name@server")
+        sizer.Add(self.box, 0, wx.EXPAND | wx.ALL, 10)
+        show = wx.Button(self, wx.ID_OK, "&Open")
+        cancel = wx.Button(self, wx.ID_CANCEL, "Cancel")
+        show.SetDefault()
+        show.Bind(wx.EVT_BUTTON, self.on_open)
+        buttons = wx.BoxSizer(wx.HORIZONTAL)
+        buttons.Add(show, 0, wx.RIGHT, 8)
+        buttons.Add(cancel)
+        sizer.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 10)
+        self.SetSizerAndFit(sizer)
+        self.SetEscapeId(wx.ID_CANCEL)
+        if self.list:
+            self.list.Bind(wx.EVT_LISTBOX_DCLICK, self.on_open)
+            self.list.SetFocus()
+        else:
+            self.box.SetFocus()
+
+    def handle(self):
+        text = self.box.GetValue().strip().lstrip("@")
+        return text.split()[0] if text else ""
+
+    def person(self):
+        """The person picked in the list, unless a handle was typed."""
+        if self.handle() or not self.list:
+            return None
+        i = self.list.GetSelection()
+        return self.people[i] if 0 <= i < len(self.people) else None
+
+    def on_open(self, event):
+        if not self.handle() and not self.person():
+            say("Type a handle first, or press Escape to cancel.")
+            self.box.SetFocus()
+            return
+        self.EndModal(wx.ID_OK)
+
+
 class LoginDialog(wx.Dialog):
     """Asks for the server, then logs in through the browser (or with a
     pasted access token). EndModal(wx.ID_OK) once logged in."""
@@ -1223,8 +1383,8 @@ class MainFrame(wx.Frame):
         self.reset_order_item = menu.Append(wx.ID_ANY, "Put the &feeds back in their usual order")
         self.reset_order_item.Enable(self.feed_order() != core.FEEDS)
         self.Bind(wx.EVT_MENU, lambda e: self.acting_on(self.reset_feed_order), self.reset_order_item)
-        download_item = menu.Append(wx.ID_ANY, "&Download audio...\tCtrl+D")
-        self.Bind(wx.EVT_MENU, lambda e: self.acting_on(self.download_audio), download_item)
+        download_item = menu.Append(wx.ID_ANY, "&Download picture or audio...\tCtrl+D")
+        self.Bind(wx.EVT_MENU, lambda e: self.acting_on(self.download), download_item)
         translate_item = menu.Append(wx.ID_ANY, "&Translate post\tCtrl+T")
         self.Bind(wx.EVT_MENU, lambda e: self.acting_on(self.translate), translate_item)
         self.timing_item = menu.AppendCheckItem(wx.ID_ANY, "Record a &timing log")
@@ -1314,8 +1474,8 @@ class MainFrame(wx.Frame):
         say(f"{self.feed_name} is now {j + 1}. {order[i]} is {i + 1}.")
 
     def next_feed(self, step):
-        """Alt+Right Arrow: the next feed in your order (after 7, back to 1).
-        Alt+Left Arrow: the one before. From a thread, from the feed it was
+        """Tab or Alt+Right Arrow: the next feed in your order (after 7, back
+        to 1). Shift+Tab or Alt+Left Arrow: the one before. From a thread, from the feed it was
         opened in; from a hashtag, Right goes to 1 and Left to 7."""
         order = self.feed_order()
         here = self.thread_stack[0]['feed'] if self.thread_stack else self.feed_name
@@ -1671,6 +1831,8 @@ class MainFrame(wx.Frame):
                 and str((post.get('account') or {}).get('id')) == str(self.my_id))
 
     def refresh_thread(self, selected):
+        if self.person_open():
+            return  # someone's posts: G fetches them again
         try:
             with busy():
                 self.timeline, self.row = core.refetch_thread(self.mastodon, self.thread_stack[-1]['post'],
@@ -1704,6 +1866,10 @@ class MainFrame(wx.Frame):
             step = -1 if key in (wx.WXK_LEFT, wx.WXK_NUMPAD_LEFT) else 1
             self.acting_on(lambda: self.next_feed(step))
             return
+        if key == wx.WXK_TAB and mods in (wx.MOD_NONE, wx.MOD_SHIFT):
+            step = -1 if mods == wx.MOD_SHIFT else 1
+            self.acting_on(lambda: self.next_feed(step))
+            return
         if mods & (wx.MOD_ALT | wx.MOD_META):
             event.Skip()
             return
@@ -1727,6 +1893,7 @@ class MainFrame(wx.Frame):
         special = {
             wx.WXK_RETURN: self.play, wx.WXK_NUMPAD_ENTER: self.play,
             wx.WXK_DELETE: self.delete_post, wx.WXK_ESCAPE: self.close_thread,
+            wx.WXK_BACK: self.close_thread,
             wx.WXK_SPACE: self.player.toggle_pause,
         }
         if key in special and mods == wx.MOD_NONE:
@@ -1748,6 +1915,7 @@ class MainFrame(wx.Frame):
         else:
             action = {
                 'h': self.show_help, 'v': self.view_post, 'i': self.show_profile, 't': self.open_thread,
+                'u': lambda: self.person_posts(always_ask=mods == wx.MOD_SHIFT),
                 'g': self.refresh, 'n': self.new_post, 'r': self.reply, 'd': self.direct_message,
                 'q': self.quote, 'p': self.create_poll, 'o': self.vote, 'f': self.toggle_favourite,
                 'b': self.toggle_boost, 'k': self.toggle_bookmark, 'l': self.follow_menu,
@@ -1783,7 +1951,7 @@ class MainFrame(wx.Frame):
             event.Skip()  # the list moves
             return
         at_oldest_end = down != self.flipped()  # oldest posts are at the bottom unless flipped
-        if self.thread_stack:
+        if self.thread_stack and not self.person_open():
             say("End of thread." if down else "Top.")
         elif at_oldest_end:
             self.load_older()
@@ -1800,10 +1968,14 @@ class MainFrame(wx.Frame):
         timeline, feed = self.timeline, self.feed_name
         last_id = timeline[-1].get('id')
         session = self.session
+        person = self.person_open()
 
         def worker():
             try:
-                older, error = core.fetch_older(self.mastodon, self.db, feed, last_id, self.my_id), None
+                if person:
+                    older, error = core.fetch_person_posts(self.mastodon, person['id'], last_id), None
+                else:
+                    older, error = core.fetch_older(self.mastodon, self.db, feed, last_id, self.my_id), None
             except Exception:
                 older, error = [], "Connection error."
             try:
@@ -1880,6 +2052,18 @@ class MainFrame(wx.Frame):
             say("Could not refresh. Showing saved posts.", interrupt=False)
 
     def refresh(self):
+        person = self.person_open()
+        if person:
+            say("Refreshing...")
+            try:
+                with busy():
+                    self.timeline = core.fetch_person_posts(self.mastodon, person['id'])
+            except Exception:
+                say("Could not load their posts.")
+                return
+            self.row = 0
+            self.update_view(read=True)
+            return
         if self.thread_stack:
             say("Refreshing thread...")
             try:
@@ -1927,12 +2111,67 @@ class MainFrame(wx.Frame):
         if not self.thread_stack:
             say("Nothing to close. Alt+F4 quits MastMuffin.")
             return
+        closing = self.person_open()
         saved = self.thread_stack.pop()
         self.feed_name, self.timeline, self.row = saved['feed'], saved['timeline'], saved['row']
         if not self.thread_stack:
             self.merge_new()  # pick up what arrived while the thread was open
         self.update_view(read=True)
-        say(f"Closed thread. {self.feed_name}.", interrupt=False)
+        closed = f"Closed posts by {get_display_name(closing)}" if closing else "Closed thread"
+        say(f"{closed}. {self.feed_name}.", interrupt=False)
+
+    # --- One person's posts ---
+
+    def person_open(self):
+        """The account whose posts are on screen (opened with U), or None."""
+        top = self.thread_stack[-1] if self.thread_stack else None
+        return top.get('person') if top else None
+
+    def person_posts(self, always_ask=False):
+        """U: the posts of the post's author, or of whoever you pick when
+        the post has more than one person in it, or of a handle you type."""
+        item = self.current()
+        people = core.get_people_in_post(item, None) if item else []
+        if len(people) == 1 and not always_ask:
+            self.open_person(people[0])
+            return
+        dlg = PersonDialog(self, people)
+        ok = dlg.ShowModal() == wx.ID_OK
+        person, handle = dlg.person(), dlg.handle()
+        dlg.Destroy()
+        if not ok:
+            return
+        if not person:
+            say(f"Looking up @{handle}...")
+            try:
+                with busy():
+                    person = find_account(self.mastodon, handle)
+            except Exception:
+                say(f"Could not look up @{handle}.")
+                return
+            if not person:
+                say(f"No one found for @{handle}.")
+                return
+        self.open_person(person)
+
+    def open_person(self, person):
+        name = get_display_name(person)
+        say(f"Loading posts by {name}...")
+        try:
+            with busy():
+                posts = core.fetch_person_posts(self.mastodon, person['id'])
+        except Exception:
+            say(f"Could not load posts by {name}.")
+            return
+        if not posts:
+            say(f"{name} has no posts you can see.")
+            return
+        self.thread_stack.append({'feed': self.feed_name, 'timeline': self.timeline,
+                                  'row': self.row, 'person': person})
+        self.feed_name = f"Posts by {name}"
+        self.timeline, self.row = posts, 0
+        self.update_view(read=True)
+        say(f"Posts by {name}. Escape goes back.", interrupt=False)
 
     # --- Reading ---
 
@@ -2010,16 +2249,21 @@ class MainFrame(wx.Frame):
         separator()
         add("Open link", "Ctrl+Shift+Enter", self.open_link, bool(item and core.get_links(item)))
         add("Play audio or video", "Enter", self.play,
-            bool(item and (core.get_audio_url(item) or core.get_youtube_url(item))))
+            bool(item and (core.get_audio_url(item) or core.get_youtube_url(item) or core.get_suno_url(item))))
         add("Describe picture", "Enter", self.describe_pictures,
             bool(item and core.undescribed_pictures(item)))
-        add("Download audio", "Ctrl+D", self.download_audio,
-            bool(item and (core.get_audio_url(item) or core.get_youtube_url(item))))
+        pictures = core.get_pictures(item) if item else []
+        sound = bool(item and (core.get_audio_url(item) or core.get_youtube_url(item)))
+        add("Download " + " or ".join((["picture" if len(pictures) == 1 else "pictures"] if pictures else [])
+                                      + (["audio"] if sound else [])),
+            "Ctrl+D", self.download, bool(pictures or sound))
         add("Translate", "Ctrl+T", self.translate, has_post)
         add("Vote or see poll results", "O", self.vote, bool(post.get('poll')))
         add("View whole post", "V", self.view_post, bool(item))
         add("Open thread", "T", self.open_thread, has_post)
         add("Profile", "I", self.show_profile, bool(item))
+        add("Posts by", "U", self.person_posts, bool(item))
+        add("Posts by someone else...", "Shift+U", lambda: self.person_posts(always_ask=True))
         separator()
         add("Follow or unfollow", "L", self.follow_menu, bool(item))
         add("Hide or show boosts from", "X", self.toggle_boosts_from, bool(item))
@@ -2034,7 +2278,8 @@ class MainFrame(wx.Frame):
         add("Show newest posts at the top" if self.newest_at_bottom() else "Show newest posts at the bottom",
             "Ctrl+R", self.toggle_order)
         if self.thread_stack:
-            add("Close thread", "Escape", self.close_thread)
+            add("Close posts by " + get_display_name(self.person_open()) if self.person_open()
+                else "Close thread", "Escape", self.close_thread)
         if entries and entries[-1] is None:
             entries.pop()
 
@@ -2068,10 +2313,12 @@ class MainFrame(wx.Frame):
         youtube_url = core.get_youtube_url(item)
         if youtube_url:
             self.player.play_youtube(youtube_url)
+        elif core.get_suno_url(item):
+            self.player.play_suno(core.get_suno_url(item))
         elif core.undescribed_pictures(item):
             self.describe_pictures()
         else:
-            say("No audio, YouTube link or undescribed picture found.")
+            say("No audio, YouTube link, Suno song or undescribed picture found.")
 
     # --- Describing pictures ---
 
@@ -2089,30 +2336,60 @@ class MainFrame(wx.Frame):
             self.view("Picture description", self.picture_text(post_id))
             return
         if self.describing:
-            say("Still describing a picture. Wait a moment, then try again.")
+            percent = self.describer.progress
+            say("Still describing a picture. Wait a moment, then try again." if percent is None
+                else f"Still downloading Gemini, {percent} percent done.")
             return
-        self.describing = True
         what = "the picture" if len(pictures) == 1 else f"the {len(pictures)} pictures"
         say(f"Describing {what}." + ("" if self.describer.ready else " The first one takes about half a minute."))
-        session = self.session
+        self.start_describing(self.session, post_id, pictures)
+
+    def start_describing(self, session, post_id, pictures, download=False):
+        self.describing = True
+
+        def progress(percent):
+            if percent % 10 == 0 and percent < 100:
+                say(f"Gemini download, {percent} percent.", interrupt=False)
 
         def worker():
             try:
+                if download:
+                    self.describer.download(progress)
+                    say("Gemini is downloaded. Describing the picture you asked about.", interrupt=False)
                 descriptions = []
                 for picture in pictures:
                     data, mime = download_picture(picture)
                     descriptions.append(self.describer.describe(data, mime) or "No description came back.")
+            except describe.Stopped:
+                return
+            except describe.DownloadNeeded:
+                self.describing = False  # before the offer looks at it
+                wx.CallAfter(self.offer_gemini, session, post_id, pictures)
+                return
             except describe.NotAvailable as e:
                 say(str(e))
                 return
             except Exception as e:
                 timing.error(f"Describing a picture failed: {type(e).__name__}: {e}")
-                say("Could not describe the picture. Try again in a moment.")
+                say("Could not finish downloading Gemini. Press Enter on the picture to try again."
+                    if download and not self.describer.ready else
+                    "Could not describe the picture. Try again in a moment.")
                 return
             finally:
                 self.describing = False
             wx.CallAfter(self._described, session, post_id, descriptions)
         threading.Thread(target=worker, daemon=True).start()
+
+    def offer_gemini(self, session, post_id, pictures):
+        """Gemini isn't on this computer (any more): ask before fetching
+        something this big."""
+        if not self or self.describing:
+            return
+        if self.confirm("Describing pictures needs Gemini, the AI that runs in Google Chrome on this computer, "
+                        "and it isn't here. Download it now? It's about 4 gigabytes, and you can keep "
+                        "reading while it downloads. Quitting MastMuffin stops the download.", default=True):
+            say("Downloading Gemini. Press Enter on a picture to hear how far it's got.")
+            self.start_describing(session, post_id, pictures, download=True)
 
     def _described(self, session, post_id, descriptions):
         self.picture_descriptions[post_id] = descriptions
@@ -2179,9 +2456,72 @@ class MainFrame(wx.Frame):
 
     # --- Downloading audio ---
 
+    def download(self):
+        """Control+D: save the post's picture or its audio. If there's more
+        than one thing to save, a list asks which."""
+        item = self.current()
+        pictures = core.get_pictures(item) if item else []
+        if not pictures:
+            self.download_audio()
+            return
+        choices = []
+        for i, picture in enumerate(pictures, 1):
+            description = " ".join((picture.get('description') or "").split()) or "no description"
+            if len(description) > 150:
+                description = description[:150].rsplit(" ", 1)[0] + "..."
+            choices.append((i, (f"Picture {i}: " if len(pictures) > 1 else "Picture: ") + description))
+        if len(pictures) > 1:
+            choices.append(('all', f"All {len(pictures)} pictures"))
+        if core.get_audio_url(item):
+            choices.append(('audio', "Audio"))
+        elif core.get_youtube_url(item):
+            choices.append(('audio', "YouTube link's sound"))
+        elif self.player.source and self.player.source[0] != 'suno' and self.player.is_playing():
+            choices.append(('audio', "What's playing"))
+        which = choices[0][0] if len(choices) == 1 else self.choose(choices, "Download what?")
+        if which is None:
+            return
+        if which == 'audio':
+            self.download_audio()
+        elif which == 'all':
+            self.download_all_pictures(item, pictures)
+        else:
+            picture = pictures[which - 1]
+            path = self.ask_save_path(picture_file_name(item, picture, which if len(pictures) > 1 else None),
+                                      "picture")
+            if path:
+                self.start_download(lambda: download_file(picture_url(picture), path), path)
+
+    def download_all_pictures(self, item, pictures):
+        """Save every picture in the post to a folder you choose. Files
+        already there are never replaced."""
+        dlg = wx.DirDialog(self, f"Folder to save the {len(pictures)} pictures in", self.download_folder())
+        folder = dlg.GetPath() if dlg.ShowModal() == wx.ID_OK else None
+        dlg.Destroy()
+        if not folder:
+            return
+        mastauth.update_setting(self.settings, 'download_folder', folder)
+        say(f"Downloading {len(pictures)} pictures...")
+
+        def worker():
+            saved, error = 0, None
+            for i, picture in enumerate(pictures, 1):
+                try:
+                    download_file(picture_url(picture),
+                                  unused_path(os.path.join(folder, picture_file_name(item, picture, i))))
+                    saved += 1
+                except Exception as e:
+                    error = e
+            where = os.path.basename(folder) or folder
+            if error:
+                say(f"Saved {saved} of {len(pictures)} pictures in {where}. {error}")
+            else:
+                say(f"Saved {saved} pictures in {where}.")
+        threading.Thread(target=worker, daemon=True).start()
+
     def download_audio(self):
-        """Control+D: save the post's audio, or its YouTube link's sound, to
-        a file you name. With no audio in the post, what's playing."""
+        """Save the post's audio, or its YouTube link's sound, to a file you
+        name. With no audio in the post, what's playing."""
         item = self.current()
         audio_url = core.get_audio_url(item) if item else None
         youtube_url = None if audio_url or not item else core.get_youtube_url(item)
@@ -2189,11 +2529,15 @@ class MainFrame(wx.Frame):
             source = ('audio', audio_url, audio_file_name(item, audio_url))
         elif youtube_url:
             source = ('youtube', youtube_url, None)
+        elif (item and core.get_suno_url(item)) or (
+                self.player.source and self.player.source[0] == 'suno' and self.player.is_playing()):
+            say("Suno songs can't be downloaded.")
+            return
         elif self.player.source and self.player.is_playing():
             source = self.player.source
             say("Downloading what's playing.")
         else:
-            say("No audio or YouTube link to download.")
+            say("No picture, audio or YouTube link to download.")
             return
         kind, url, name = source
         if kind == 'audio':
@@ -2222,15 +2566,22 @@ class MainFrame(wx.Frame):
         if path:
             self.start_download(lambda: download_youtube(url, path), path)
 
-    def ask_save_path(self, name):
-        """The standard Save box, starting in the folder you saved to last
-        (your Downloads folder the first time). None if cancelled."""
+    def download_folder(self):
+        """The folder you saved to last, or your Downloads folder."""
         folder = self.settings.get('download_folder')
         if not folder or not os.path.isdir(folder):
             folder = os.path.join(os.path.expanduser("~"), "Downloads")
+        return folder
+
+    def ask_save_path(self, name, what="audio"):
+        """The standard Save box, starting in the folder you saved to last
+        (your Downloads folder the first time). None if cancelled."""
+        folder = self.download_folder()
         ext = os.path.splitext(name)[1] or ".mp3"
-        dlg = wx.FileDialog(self, "Save audio as", folder, name,
-                            f"Audio (*{ext})|*{ext}|All files|*.*",
+        if what == "picture":  # two posts by one person on one day would get the same name
+            name = os.path.basename(unused_path(os.path.join(folder, name)))
+        dlg = wx.FileDialog(self, f"Save {what} as", folder, name,
+                            f"{what.capitalize()} (*{ext})|*{ext}|All files|*.*",
                             wx.FD_SAVE | wx.FD_OVERWRITE_PROMPT)
         path = dlg.GetPath() if dlg.ShowModal() == wx.ID_OK else None
         dlg.Destroy()

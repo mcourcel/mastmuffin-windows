@@ -1,6 +1,6 @@
 # MastMuffin for Windows
 
-MastMuffin is a Mastodon client that talks through your screen reader. It lets you read your Home feed, notifications, mentions and direct messages, follow conversations, post, reply, boost, favourite and bookmark, and play audio and YouTube links. It is the Windows version of MastMuffin for the BTSpeak, with the same keys wherever Windows allows.
+MastMuffin is a Mastodon client that talks through your screen reader. It lets you read your Home feed, notifications, mentions and direct messages, follow conversations, post, reply, boost, favourite and bookmark, and play audio, YouTube and Suno links. It is the Windows version of MastMuffin for the BTSpeak, with the same keys wherever Windows allows.
 
 Each feed is an ordinary Windows list, one post per item, so your screen reader (JAWS, NVDA and others) reads each post as you arrow to it and shows it on your braille display, just as in any other list. Short messages, such as "Boosted" or "Home loaded", come through your screen reader too, using Prism. New posts arrive live while MastMuffin is open, with a short sound so you know something came in.
 
@@ -37,7 +37,7 @@ Press a number to open a feed:
 - 7: Favourites
 - 8: Hashtags you follow, each in its own feed
 
-Alt+Right Arrow goes to the next feed, and Alt+Left Arrow to the one before, in your order. After the last one, 7, Alt+Right Arrow goes back round to 1, and before 1, Alt+Left Arrow goes to 7. From a thread, it goes from the feed you opened the thread in.
+Tab or Alt+Right Arrow goes to the next feed, and Shift+Tab or Alt+Left Arrow to the one before, in your order. After the last one, 7, it goes back round to 1, and before 1, to 7. From a thread, it goes from the feed you opened the thread in.
 
 That's the usual order, and you can change it. Open a feed, then press Control+Shift+Up Arrow to move it one number nearer 1, or Control+Shift+Down Arrow to move it one number nearer 7. It swaps places with the feed that was there, and MastMuffin says both, for example "Direct Messages is now 3. Mentions is 4." Press it again to move the feed further. MastMuffin remembers the order; "Put the feeds back in their usual order" in the MastMuffin menu undoes it.
 
@@ -54,7 +54,7 @@ Press F1 or H at any time for the full list.
 | Key | What it does |
 | --- | --- |
 | 1 to 7 | Home, Notifications, Mentions, Direct Messages, Sent, Bookmarks, Favourites (the usual order) |
-| Alt+Left and Right Arrows | The feed before or after the one you're in |
+| Tab, Shift+Tab (or Alt+Right and Left Arrows) | The next feed, or the one before |
 | Control+Shift+Up and Down Arrows | Move the feed you're in one number nearer 1, or nearer 7 |
 | 8 | Hashtags you follow; open any hashtag; show hidden ones again |
 | a | Hashtags in the post: open, follow or unfollow, hide or show |
@@ -67,7 +67,7 @@ Press F1 or H at any time for the full list.
 | v | Read the whole post in a viewer; Escape closes it |
 | i | Author's profile |
 | t | Open the thread |
-| Escape | Close the thread |
+| Escape or Backspace | Close the thread |
 | n | New post |
 | r | Reply to everyone in the conversation |
 | d | Direct message |
@@ -85,13 +85,13 @@ Press F1 or H at any time for the full list.
 | k | Bookmark, or remove it |
 | l | Follow or unfollow someone in the post, or anyone by typing their handle |
 | x | Hide or show boosts from someone you follow |
-| Enter | Play audio or a YouTube link |
+| Enter | Play audio, a YouTube link or a Suno song |
 | Space | Pause or resume |
 | s | Stop playing |
 | m | What's playing and how far through |
 | [ and ] | Back or forward 10 seconds |
 | - and = | Volume down or up |
-| Control+D | Download the audio or YouTube sound to a file |
+| Control+D | Download the picture, audio or YouTube sound to a file |
 | g | Refresh the current feed |
 | F1 or h | Help |
 | Alt+F4 | Quit |
@@ -108,17 +108,25 @@ New posts, replies and quotes have a "Who can see it" combo box below the box yo
 
 To attach pictures, video or sound to a new post, reply, direct message or quote, Tab to "Attach media" (or press Alt+M) and choose the file. MastMuffin then asks for a description of it for people who can't see or hear it. The attachments list shows what's attached, and "Remove attachment" (Alt+R) takes one off. Your server sets how many you can attach, usually 4 pictures, or 1 video or sound.
 
-## Audio and YouTube
+## Audio, YouTube and Suno
 
 Press Enter on a post to play its audio attachment, an MP3 link in it, or a YouTube link in it. YouTube takes a few seconds to load; you can keep reading while it does, and MastMuffin says the video's title when it starts. Only the sound is played. Everything plays through Windows' own media player, so nothing extra needs installing.
 
-To keep a copy, press Control+D. The Save box opens with a name filled in: an MP3 link's own name, the video's title for YouTube, or who posted it and when for an attached sound. Change the name or folder if you like and press Enter. You can keep reading while it downloads, and MastMuffin says "Saved" when it's done. The Save box starts in the folder you saved to last, your Downloads folder the first time. If the post you're on has no audio, Control+D downloads whatever is playing. YouTube sound is saved as it comes, usually an .m4a file, which Windows' media player and most others play.
+Enter also plays a Suno song linked in a post, with the same keys to pause, stop, move and change the volume. It plays through Suno's own player, kept out of sight, which needs Microsoft Edge WebView2 (Windows 11 comes with it). Suno songs can't be downloaded with Control+D; Control+Shift+Enter opens the song in your browser.
+
+To keep a copy of other audio, press Control+D. The Save box opens with a name filled in: an MP3 link's own name, the video's title for YouTube, or who posted it and when for an attached sound. Change the name or folder if you like and press Enter. You can keep reading while it downloads, and MastMuffin says "Saved" when it's done. The Save box starts in the folder you saved to last, your Downloads folder the first time. If the post you're on has no audio, Control+D downloads whatever is playing. YouTube sound is saved as it comes, usually an .m4a file, which Windows' media player and most others play.
+
+## Downloading Pictures
+
+Press Control+D on a post with a picture. The Save box opens with a name filled in, made from who posted it and when; change the name or folder if you like and press Enter. MastMuffin says "Saved" when it's done. If the post has more than one picture, or has audio too, a list comes up first: each picture with its description, all the pictures, and the audio. "All pictures" asks for a folder and saves every one there, without replacing any files you already have.
 
 ## Describing Pictures
 
 Press Enter on a post with a picture that has no description, and no audio to play. MastMuffin says "Describing the picture", and the description opens in a viewer you can read with speech or braille; Escape closes it. Press Enter again to read it again, or V to see it with the rest of the post. A post with several undescribed pictures gets a description of each.
 
-The descriptions come from Gemini Nano, the AI that Google Chrome downloads to run on your own computer, so you need Google Chrome, on a computer that can run Gemini. MastMuffin starts a hidden copy of Chrome with its own settings, which uses the Gemini that Chrome already downloaded; your own Chrome, its windows and its logins aren't touched. Nothing is sent anywhere: the picture is described on your computer. The first description takes about half a minute while Gemini loads, later ones about 10 seconds; the hidden Chrome closes after five idle minutes, and when you quit MastMuffin. AI descriptions can be wrong, so don't rely on them for anything important.
+The descriptions come from Gemini Nano, the AI that Google Chrome downloads to run on your own computer, so you need Google Chrome, on a computer that can run Gemini. MastMuffin starts a hidden copy of Chrome with its own settings; your own Chrome, its windows and its logins aren't touched. Nothing is sent anywhere: the picture is described on your computer. The first description takes about half a minute while Gemini loads, later ones about 10 seconds; the hidden Chrome closes after five idle minutes, and when you quit MastMuffin. AI descriptions can be wrong, so don't rely on them for anything important.
+
+If your Chrome already has Gemini, MastMuffin uses that. If not, it offers to download it: about 4 gigabytes, once. You can keep reading while it downloads. MastMuffin says how far it's got every 10 percent, or whenever you press Enter on an undescribed picture, and describes the picture you asked about when it's done. Quitting MastMuffin stops the download. Chrome deletes Gemini when it hasn't been used for about a month or the disk is nearly full; MastMuffin then offers to download it again.
 
 ## Translating
 
@@ -144,7 +152,7 @@ If you're offline, MastMuffin still opens and shows the posts it saved last time
 
 Your login and saved posts are kept in the MastMuffin folder inside your AppData\Roaming folder (type %APPDATA%\MastMuffin in the Run box to open it). To log out completely, delete config.json there.
 
-The hidden Chrome used for picture descriptions keeps its settings in %LOCALAPPDATA%\MastMuffin\Gemini. Its OptGuideOnDeviceModel folder is a link to Chrome's own copy of Gemini, not a copy.
+The hidden Chrome used for picture descriptions keeps its settings in %LOCALAPPDATA%\MastMuffin\Gemini. Its OptGuideOnDeviceModel folder is Gemini itself, about 4 gigabytes, or a link to your Chrome's copy if it had one.
 
 ## Running From Source
 
