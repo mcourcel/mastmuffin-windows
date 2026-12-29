@@ -26,6 +26,7 @@ import core
 import suno
 import describe
 import mastauth
+import updater
 from core import (get_target, get_post_summary, get_display_name, get_clean_handle, person_label,
                   list_names, is_direct, without_hidden)
 
@@ -37,6 +38,14 @@ except Exception as e:
     PRISM_ERROR = f"{type(e).__name__}: {e}"
 
 APP_NAME = "MastMuffin"
+VERSION = "1.5.0"   # the release's tag on GitHub, without the v
+REPO = "mcourcel/mastmuffin-windows"
+RELEASE_ZIP = "MastMuffin-Windows.zip"
+ABOUT_TEXT = """A Mastodon client that talks through your screen reader.
+
+By Martin Courcelles.
+
+The Windows version of MastMuffin for the BTSpeak. Speech uses Prism, and YouTube sound uses yt-dlp."""
 APP_DIR = os.path.dirname(sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__))
 SOUNDS_DIR = os.path.join(APP_DIR, "sounds")
 ALERT_SOUNDS = {'post': "new-post.wav", 'mention': "mention.wav", 'dm': "direct-message.wav"}
@@ -135,6 +144,8 @@ Control+D: download the post's audio, or its YouTube link's sound, to a file. A 
 Other
 G: refresh the current feed.
 F1 or H: this help.
+The Help menu (Alt+H) has this help, "Check for updates", and "About MastMuffin", which says which version you have.
+MastMuffin looks for a newer version when it starts, and only says something if there is one. Update now downloads it, installs it and starts MastMuffin again; Not now asks again next time; Skip this version waits for the one after. To stop it looking, untick "Check for updates when MastMuffin starts" in the Help menu.
 Alt+F4: quit MastMuffin.
 The MastMuffin menu (Alt) can also log you in to another account.
 
@@ -1348,6 +1359,10 @@ class MainFrame(wx.Frame):
         self.poll_stop = None
         self.last_stream_warning = 0
         self.settings = mastauth.load_settings()
+        self.updates = updater.Updates(
+            self, APP_NAME, VERSION, REPO, RELEASE_ZIP, ABOUT_TEXT, say, self.settings.get,
+            lambda key, value: mastauth.update_setting(self.settings, key, value),
+            os.path.join(os.environ.get("LOCALAPPDATA") or mastauth.CONFIG_DIR, "MastMuffin"))
         self.build_menu()
         self.beat_timer = wx.Timer(self)
         self.Bind(wx.EVT_TIMER, self.heartbeat, self.beat_timer)
@@ -1377,7 +1392,6 @@ class MainFrame(wx.Frame):
 
     def build_menu(self):
         menu = wx.Menu()
-        help_item = menu.Append(wx.ID_HELP, "&Keys and help\tF1")
         self.order_item = menu.AppendCheckItem(wx.ID_ANY, "&Newest posts at the bottom\tCtrl+R")
         self.order_item.Check(self.newest_at_bottom())
         self.reset_order_item = menu.Append(wx.ID_ANY, "Put the &feeds back in their usual order")
@@ -1395,6 +1409,17 @@ class MainFrame(wx.Frame):
         exit_item = menu.Append(wx.ID_EXIT, "E&xit")
         bar = wx.MenuBar()
         bar.Append(menu, "&MastMuffin")
+        help_menu = wx.Menu()
+        help_item = help_menu.Append(wx.ID_HELP, "&Keys and help\tF1")
+        update_item = help_menu.Append(wx.ID_ANY, "Check for &updates...")
+        self.Bind(wx.EVT_MENU, lambda e: self.acting_on(self.updates.check), update_item)
+        start_item = help_menu.AppendCheckItem(wx.ID_ANY, "Check for updates when MastMuffin &starts")
+        start_item.Check(self.updates.at_start())
+        self.Bind(wx.EVT_MENU, lambda e: self.updates.toggle_at_start(), start_item)
+        help_menu.AppendSeparator()
+        about_item = help_menu.Append(wx.ID_ABOUT, "&About MastMuffin")
+        self.Bind(wx.EVT_MENU, lambda e: self.acting_on(self.updates.about), about_item)
+        bar.Append(help_menu, "&Help")
         self.SetMenuBar(bar)
         self.Bind(wx.EVT_MENU, lambda e: self.acting_on(self.show_help), help_item)
         self.Bind(wx.EVT_MENU, lambda e: self.acting_on(self.toggle_order), self.order_item)
@@ -3172,6 +3197,8 @@ def get_client(force_login):
 
 
 def main():
+    if updater.finish_update(APP_NAME):
+        return
     app = wx.App(False)
     os.makedirs(mastauth.CONFIG_DIR, exist_ok=True)
     client = get_client("--login" in sys.argv)
@@ -3182,6 +3209,7 @@ def main():
     frame.Show()
     frame.Raise()
     frame.panel.SetFocus()  # the screen reader says the feed and reads the post you're on
+    frame.updates.started()
     app.MainLoop()
 
 

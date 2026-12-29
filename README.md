@@ -142,6 +142,16 @@ Translations come from Google Translate's free service, which needs no account. 
 
 If several things arrive at once, you hear only the most important one. Your own posts make no sound. The sounds are in the sounds folder, made by make_sounds.py.
 
+## Updates
+
+MastMuffin looks for a newer version each time it starts, and says nothing unless there is one. Then a box tells you what's new, with these buttons:
+
+- Update now downloads it, installs it and starts MastMuffin again. You can keep reading while it downloads. Your login and settings are kept.
+- Skip this version doesn't offer that one again.
+- Not now, or Escape, asks again next time.
+
+To look for yourself, choose "Check for updates" in the Help menu (Alt+H). To stop MastMuffin looking when it starts, untick "Check for updates when MastMuffin starts" there. "About MastMuffin" says which version you have. The check asks GitHub, where MastMuffin is published, for the newest version, and sends nothing about you or your account.
+
 ## Troubleshooting
 
 If MastMuffin says "Your saved login no longer works", the login box opens again.
