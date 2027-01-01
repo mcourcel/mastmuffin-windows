@@ -304,6 +304,24 @@ def get_audio_url(item):
             return a['href']
     return None
 
+def get_video_url(item):
+    """The post's attached video. Animations ("gifv") have no sound, so
+    they don't count."""
+    for attachment in get_target(item).get('media_attachments') or []:
+        url = attachment.get('url') or attachment.get('remote_url')
+        if attachment.get('type') == 'video' and url:
+            return url
+    return None
+
+def get_sound(item):
+    """(web address, "audio" or "video") of what Enter plays from the post
+    itself, or (None, None)."""
+    url = get_audio_url(item)
+    if url:
+        return url, "audio"
+    url = get_video_url(item)
+    return (url, "video") if url else (None, None)
+
 def get_pictures(item):
     """The post's picture attachments."""
     return [m for m in get_target(item).get('media_attachments') or []

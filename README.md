@@ -66,6 +66,8 @@ Press F1 or H at any time for the full list.
 | c | Read the current post again |
 | v | Read the whole post in a viewer; Escape closes it |
 | i | Author's profile |
+| u | Someone's posts: pick a person in the post, or Tab to the box and type @ and part of a name, then Up or Down Arrow and Enter |
+| Shift+U | The same, starting in the box |
 | t | Open the thread |
 | Escape or Backspace | Close the thread |
 | n | New post |
@@ -110,11 +112,11 @@ To attach pictures, video or sound to a new post, reply, direct message or quote
 
 ## Audio, YouTube and Suno
 
-Press Enter on a post to play its audio attachment, an MP3 link in it, or a YouTube link in it. YouTube takes a few seconds to load; you can keep reading while it does, and MastMuffin says the video's title when it starts. Only the sound is played. Everything plays through Windows' own media player, so nothing extra needs installing.
+Press Enter on a post to play its audio or video attachment, an MP3 link in it, or a YouTube link in it. YouTube takes a few seconds to load; you can keep reading while it does, and MastMuffin says the video's title when it starts. Only the sound is played. Everything plays through Windows' own media player, so nothing extra needs installing.
 
 Enter also plays a Suno song linked in a post, with the same keys to pause, stop, move and change the volume. It plays through Suno's own player, kept out of sight, which needs Microsoft Edge WebView2 (Windows 11 comes with it). Suno songs can't be downloaded with Control+D; Control+Shift+Enter opens the song in your browser.
 
-To keep a copy of other audio, press Control+D. The Save box opens with a name filled in: an MP3 link's own name, the video's title for YouTube, or who posted it and when for an attached sound. Change the name or folder if you like and press Enter. You can keep reading while it downloads, and MastMuffin says "Saved" when it's done. The Save box starts in the folder you saved to last, your Downloads folder the first time. If the post you're on has no audio, Control+D downloads whatever is playing. YouTube sound is saved as it comes, usually an .m4a file, which Windows' media player and most others play.
+To keep a copy of other audio, press Control+D. The Save box opens with a name filled in: an MP3 link's own name, the video's title for YouTube, or who posted it and when for an attached sound or video. An attached video is saved whole, picture and all. Change the name or folder if you like and press Enter. You can keep reading while it downloads, and MastMuffin says "Saved" when it's done. The Save box starts in the folder you saved to last, your Downloads folder the first time. If the post you're on has no audio, Control+D downloads whatever is playing. YouTube sound is saved as it comes, usually an .m4a file, which Windows' media player and most others play.
 
 ## Downloading Pictures
 

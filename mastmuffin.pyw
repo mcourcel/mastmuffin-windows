@@ -38,7 +38,7 @@ except Exception as e:
     PRISM_ERROR = f"{type(e).__name__}: {e}"
 
 APP_NAME = "MastMuffin"
-VERSION = "1.5.0"   # the release's tag on GitHub, without the v
+VERSION = "1.5.1"   # the release's tag on GitHub, without the v
 REPO = "mcourcel/mastmuffin-windows"
 RELEASE_ZIP = "MastMuffin-Windows.zip"
 ABOUT_TEXT = """A Mastodon client that talks through your screen reader.
@@ -93,7 +93,7 @@ C: read the current post again.
 W: where you are, for example "Home, 4 of 20".
 V: read the whole post in a viewer, with who and when, links, polls and image descriptions. Escape comes back.
 I: profile of the post's author, and whether you follow each other.
-U: the posts of the post's author, newest first, as their own feed: their posts, boosts and replies. Moving past the oldest loads older ones. If the post has more than one person in it (a boost, or people mentioned), a list of them comes up: arrow to the one you want and press Enter. Below the list is a box where you can type anyone's handle instead, such as @name@server. Shift+U always shows the list and the box, even on a post with only one person. Escape goes back to where you were.
+U: read someone's posts, newest first, as their own feed: their posts, boosts and replies. A list of the people in the post comes up, starting on its author: arrow to the one you want and press Enter. Or Tab to the box below the list and type @ and part of a name; Up and Down Arrows go through the matching people, just like when you write a post, and Enter opens the one you're on. Tab puts the name in the box instead. You can also type a whole handle, such as @name@server. Shift+U starts in that box. Moving past the oldest post loads older ones. Escape goes back to where you were.
 
 Threads
 T: open the thread of the post: the whole conversation, from the first post to the latest reply.
@@ -133,13 +133,13 @@ Enter, on a post with a picture that has no description (and no audio to play): 
 Control+D, on a post with a picture: download the picture to a file. A Save box lets you choose the name and folder. If the post has more than one picture, or audio too, a list asks what to download; "All pictures" saves every one to a folder you choose.
 
 Audio, YouTube and Suno
-Enter: play the post's audio, an MP3 link in it, its YouTube link (sound only), or its Suno song.
+Enter: play the post's audio or video (sound only), an MP3 link in it, its YouTube link (sound only), or its Suno song.
 Space: pause or resume.
 S: stop.
 M: what's playing, and how far through it is.
 Left and Right brackets: back or forward 10 seconds.
 Minus and Equals: volume down or up.
-Control+D: download the post's audio, or its YouTube link's sound, to a file. A Save box lets you choose the name and folder; it starts in the folder you saved to last. With no audio in the post, it downloads what's playing. Suno songs can't be downloaded. You can keep reading while it downloads, and MastMuffin says when it's saved.
+Control+D: download the post's audio or video, or its YouTube link's sound, to a file. A Save box lets you choose the name and folder; it starts in the folder you saved to last. With no audio or video in the post, it downloads what's playing. Suno songs can't be downloaded. You can keep reading while it downloads, and MastMuffin says when it's saved.
 
 Other
 G: refresh the current feed.
@@ -385,7 +385,7 @@ def audio_file_name(item, url):
     path_name = os.path.basename(unquote(urlparse(url).path))
     ext = os.path.splitext(path_name)[1].lower() or ".mp3"
     post = get_target(item)
-    attached = any((a.get('url') or "") == url for a in post.get('media_attachments') or [])
+    attached = any(url in (a.get('url'), a.get('remote_url')) for a in post.get('media_attachments') or [])
     if path_name and not attached:
         return safe_file_name(os.path.splitext(path_name)[0]) + ext
     who = get_display_name(post.get('account') or {}) or "audio"
@@ -554,6 +554,9 @@ class Player:
     # How long Windows' player gets to really start before MastMuffin
     # decides it won't.
     START_WAIT = 5.0
+    # The same when there's no other way to play it: a big video on a slow
+    # server can take a while.
+    LONG_START_WAIT = 20.0
 
     def play(self, url, title, announce, fallback=None):
         """Play url (a web address or a file). "announce" is said once the
@@ -598,7 +601,8 @@ class Player:
                 announcer.disturb()
                 say(self.announce)
             return
-        if time.monotonic() - self.started_at > self.START_WAIT:
+        wait = self.START_WAIT if self.fallback else self.LONG_START_WAIT
+        if time.monotonic() - self.started_at > wait:
             self.ctrl.Stop()
             self._failed()
             return
@@ -805,7 +809,99 @@ class ViewerDialog(wx.Dialog):
         box.SetFocus()
 
 
-class ComposeDialog(wx.Dialog):
+class NameCompletion:
+    """@name completion for a dialog with a text box in self.text: on an
+    @name, Up and Down Arrows go through matching people and Tab puts one in."""
+
+    def setup_completion(self, mastodon):
+        self.mastodon = mastodon
+        self.completion = {'query': None, 'matches': [], 'index': -1}
+
+    def completed(self):
+        """Called after a name has been put in."""
+
+    def completion_key(self, event):
+        """Act on a key pressed in the box. True if it was used."""
+        key = event.GetKeyCode()
+        if event.GetModifiers() != wx.MOD_NONE or not self.word_at_cursor():
+            return False
+        if key in (wx.WXK_UP, wx.WXK_DOWN, wx.WXK_NUMPAD_UP, wx.WXK_NUMPAD_DOWN):
+            self.move_completion(-1 if key in (wx.WXK_UP, wx.WXK_NUMPAD_UP) else 1)
+        elif key == wx.WXK_TAB:
+            self.complete()
+        else:
+            return False
+        return True
+
+    def word_at_cursor(self):
+        """(text, start, end, query) for an @word at the cursor, or None."""
+        if self.mastodon is None:
+            return None
+        text = self.text.GetValue()
+        pos = max(0, min(self.text.GetInsertionPoint(), len(text)))
+        start = pos
+        while start > 0 and not text[start - 1].isspace():
+            start -= 1
+        end = pos
+        while end < len(text) and not text[end].isspace():
+            end += 1
+        word = text[start:end]
+        if len(word) < 2 or not word.startswith("@"):
+            return None
+        return text, start, end, word[1:]
+
+    def lookup(self, query):
+        state = self.completion
+        if state['query'] != query:
+            state.update(query=query, matches=[], index=-1)
+            try:
+                with busy():
+                    # People you follow first, then everyone else.
+                    found = list(self.mastodon.account_search(query, limit=10, following=True))
+                    found += list(self.mastodon.account_search(query, limit=10))
+                seen = set()
+                for a in found:
+                    if a['acct'] not in seen and len(state['matches']) < 10:
+                        seen.add(a['acct'])
+                        state['matches'].append((a['acct'], a.get('display_name') or a.get('username') or ""))
+            except Exception:
+                state['query'] = None
+                say("Could not search for people.")
+                return False
+        if not state['matches']:
+            say(f"No one found for @{query}.")
+            return False
+        return True
+
+    def move_completion(self, step):
+        found = self.word_at_cursor()
+        if not self.lookup(found[3]):
+            return
+        state = self.completion
+        index = 0 if state['index'] < 0 else state['index'] + step
+        if 0 <= index < len(state['matches']):
+            state['index'] = index
+            acct, name = state['matches'][index]
+            say(f"@{acct}, {name}, {index + 1} of {len(state['matches'])}")
+        else:
+            wx.Bell()
+
+    def complete(self):
+        text, start, end, query = self.word_at_cursor()
+        if not self.lookup(query):
+            return
+        acct, name = self.completion['matches'][max(self.completion['index'], 0)]
+        rest = text[end:]
+        if not rest.startswith(" "):
+            rest = " " + rest
+        self.text.ChangeValue(text[:start] + "@" + acct + rest)
+        self.text.SetInsertionPoint(start + len(acct) + 2)
+        self.completed()
+        self.completion.update(query=None, matches=[], index=-1)
+        say(f"@{acct}")
+
+
+class ComposeDialog(NameCompletion, wx.Dialog):
     """A box to type a post in. Enter sends, Shift+Enter is a new line. On an
     @name, Up and Down Arrows go through matching people and Tab puts one in.
 
@@ -820,13 +916,12 @@ class ComposeDialog(wx.Dialog):
                  people=None, people_required=False, visibility=None):
         super().__init__(parent, title=prompt, size=(560, 400),
                          style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
-        self.mastodon = mastodon
+        self.setup_completion(mastodon)
         self.limit = limit
         self.max_media = max_media
         self.media = []  # (file path, description)
         self.people = list(people or [])
         self.people_required = people_required
-        self.completion = {'query': None, 'matches': [], 'index': -1}
         label = wx.StaticText(self, label=prompt)
         self.text = wx.TextCtrl(self, value=default, style=wx.TE_MULTILINE)
         self.text.SetName(prompt)
@@ -963,79 +1058,11 @@ class ComposeDialog(wx.Dialog):
             return
         if key in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER) and mods in (wx.MOD_NONE, wx.MOD_CONTROL):
             self.send()
-        elif key in (wx.WXK_UP, wx.WXK_DOWN) and mods == wx.MOD_NONE and self.word_at_cursor():
-            self.move_completion(-1 if key == wx.WXK_UP else 1)
-        elif key == wx.WXK_TAB and mods == wx.MOD_NONE and self.word_at_cursor():
-            self.complete()
-        else:
+        elif not self.completion_key(event):
             event.Skip()
 
-    def word_at_cursor(self):
-        """(text, start, end, query) for an @word at the cursor, or None."""
-        if self.mastodon is None:
-            return None
-        text = self.text.GetValue()
-        pos = max(0, min(self.text.GetInsertionPoint(), len(text)))
-        start = pos
-        while start > 0 and not text[start - 1].isspace():
-            start -= 1
-        end = pos
-        while end < len(text) and not text[end].isspace():
-            end += 1
-        word = text[start:end]
-        if len(word) < 2 or not word.startswith("@"):
-            return None
-        return text, start, end, word[1:]
-
-    def lookup(self, query):
-        state = self.completion
-        if state['query'] != query:
-            state.update(query=query, matches=[], index=-1)
-            try:
-                with busy():
-                    # People you follow first, then everyone else.
-                    found = list(self.mastodon.account_search(query, limit=10, following=True))
-                    found += list(self.mastodon.account_search(query, limit=10))
-                seen = set()
-                for a in found:
-                    if a['acct'] not in seen and len(state['matches']) < 10:
-                        seen.add(a['acct'])
-                        state['matches'].append((a['acct'], a.get('display_name') or a.get('username') or ""))
-            except Exception:
-                state['query'] = None
-                say("Could not search for people.")
-                return False
-        if not state['matches']:
-            say(f"No one found for @{query}.")
-            return False
-        return True
-
-    def move_completion(self, step):
-        found = self.word_at_cursor()
-        if not self.lookup(found[3]):
-            return
-        state = self.completion
-        index = 0 if state['index'] < 0 else state['index'] + step
-        if 0 <= index < len(state['matches']):
-            state['index'] = index
-            acct, name = state['matches'][index]
-            say(f"@{acct}, {name}, {index + 1} of {len(state['matches'])}")
-        else:
-            wx.Bell()
-
-    def complete(self):
-        text, start, end, query = self.word_at_cursor()
-        if not self.lookup(query):
-            return
-        acct, name = self.completion['matches'][max(self.completion['index'], 0)]
-        rest = text[end:]
-        if not rest.startswith(" "):
-            rest = " " + rest
-        self.text.ChangeValue(text[:start] + "@" + acct + rest)
-        self.text.SetInsertionPoint(start + len(acct) + 2)
+    def completed(self):
         self.on_text(None)
-        self.completion.update(query=None, matches=[], index=-1)
-        say(f"@{acct}")
 
 
 class PollDialog(wx.Dialog):
@@ -1113,14 +1140,18 @@ class PollDialog(wx.Dialog):
         self.EndModal(wx.ID_OK)
 
 
-class PersonDialog(wx.Dialog):
+class PersonDialog(NameCompletion, wx.Dialog):
     """Whose posts to read: a list of the people in a post, and below it a
-    box to type anyone's handle instead. Enter in either opens. Returns
-    with person() (an account from the list) or handle() (what was typed)."""
+    box to type anyone's @name instead, with the same completion as when
+    writing a post. Enter in either opens. Returns with person() (an account
+    from the list) or handle() (what was typed). With typing, the box starts
+    with the focus instead of the list."""
 
-    def __init__(self, parent, people):
+    def __init__(self, parent, people, mastodon=None, typing=False):
         super().__init__(parent, title="Whose posts", style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
+        self.setup_completion(mastodon)
         self.people = list(people)
+        self.from_list = False
         sizer = wx.BoxSizer(wx.VERTICAL)
         self.list = None
         if self.people:
@@ -1129,11 +1160,11 @@ class PersonDialog(wx.Dialog):
             self.list.SetName("People in this post")
             self.list.SetSelection(0)
             sizer.Add(self.list, 1, wx.EXPAND | wx.ALL, 10)
-        sizer.Add(wx.StaticText(self, label="Or type a &handle, such as @name@server"),
+        sizer.Add(wx.StaticText(self, label="Or &type @ and part of a name, then Up or Down Arrow"),
                   0, wx.LEFT | wx.RIGHT | wx.TOP, 10)
-        self.box = wx.TextCtrl(self, size=(420, -1))
-        self.box.SetName("Or type a handle, such as @name@server")
-        sizer.Add(self.box, 0, wx.EXPAND | wx.ALL, 10)
+        self.text = wx.TextCtrl(self, size=(420, -1))
+        self.text.SetName("Or type @ and part of a name, then Up or Down Arrow")
+        sizer.Add(self.text, 0, wx.EXPAND | wx.ALL, 10)
         show = wx.Button(self, wx.ID_OK, "&Open")
         cancel = wx.Button(self, wx.ID_CANCEL, "Cancel")
         show.SetDefault()
@@ -1146,25 +1177,40 @@ class PersonDialog(wx.Dialog):
         self.SetEscapeId(wx.ID_CANCEL)
         if self.list:
             self.list.Bind(wx.EVT_LISTBOX_DCLICK, self.on_open)
+        self.Bind(wx.EVT_CHAR_HOOK, self.on_key)
+        if self.list and not typing:
             self.list.SetFocus()
         else:
-            self.box.SetFocus()
+            self.text.SetFocus()
+
+    def on_key(self, event):
+        if wx.Window.FindFocus() is not self.text or not self.completion_key(event):
+            event.Skip()
 
     def handle(self):
-        text = self.box.GetValue().strip().lstrip("@")
+        """What was typed; or, if you've arrowed to one of the matches
+        without pressing Tab, that person."""
+        if self.from_list:
+            return ""
+        found, state = self.word_at_cursor(), self.completion
+        if found and state['index'] >= 0 and state['query'] == found[3]:
+            return state['matches'][state['index']][0]
+        text = self.text.GetValue().strip().lstrip("@")
         return text.split()[0] if text else ""
 
     def person(self):
-        """The person picked in the list, unless a handle was typed."""
+        """The person picked in the list, unless a name was typed. Enter in
+        the list always means the list."""
         if self.handle() or not self.list:
             return None
         i = self.list.GetSelection()
         return self.people[i] if 0 <= i < len(self.people) else None
 
     def on_open(self, event):
+        self.from_list = self.list is not None and wx.Window.FindFocus() is self.list
         if not self.handle() and not self.person():
-            say("Type a handle first, or press Escape to cancel.")
-            self.box.SetFocus()
+            say("Type a name first, or press Escape to cancel.")
+            self.text.SetFocus()
             return
         self.EndModal(wx.ID_OK)
 
@@ -1397,7 +1443,7 @@ class MainFrame(wx.Frame):
         self.reset_order_item = menu.Append(wx.ID_ANY, "Put the &feeds back in their usual order")
         self.reset_order_item.Enable(self.feed_order() != core.FEEDS)
         self.Bind(wx.EVT_MENU, lambda e: self.acting_on(self.reset_feed_order), self.reset_order_item)
-        download_item = menu.Append(wx.ID_ANY, "&Download picture or audio...\tCtrl+D")
+        download_item = menu.Append(wx.ID_ANY, "&Download picture, audio or video...\tCtrl+D")
         self.Bind(wx.EVT_MENU, lambda e: self.acting_on(self.download), download_item)
         translate_item = menu.Append(wx.ID_ANY, "&Translate post\tCtrl+T")
         self.Bind(wx.EVT_MENU, lambda e: self.acting_on(self.translate), translate_item)
@@ -1940,7 +1986,7 @@ class MainFrame(wx.Frame):
         else:
             action = {
                 'h': self.show_help, 'v': self.view_post, 'i': self.show_profile, 't': self.open_thread,
-                'u': lambda: self.person_posts(always_ask=mods == wx.MOD_SHIFT),
+                'u': lambda: self.person_posts(typing=mods == wx.MOD_SHIFT),
                 'g': self.refresh, 'n': self.new_post, 'r': self.reply, 'd': self.direct_message,
                 'q': self.quote, 'p': self.create_poll, 'o': self.vote, 'f': self.toggle_favourite,
                 'b': self.toggle_boost, 'k': self.toggle_bookmark, 'l': self.follow_menu,
@@ -2152,15 +2198,12 @@ class MainFrame(wx.Frame):
         top = self.thread_stack[-1] if self.thread_stack else None
         return top.get('person') if top else None
 
-    def person_posts(self, always_ask=False):
-        """U: the posts of the post's author, or of whoever you pick when
-        the post has more than one person in it, or of a handle you type."""
+    def person_posts(self, typing=False):
+        """U: the posts of whoever you pick from the people in the post, or
+        whose name you type. Shift+U starts in the box to type in."""
         item = self.current()
         people = core.get_people_in_post(item, None) if item else []
-        if len(people) == 1 and not always_ask:
-            self.open_person(people[0])
-            return
-        dlg = PersonDialog(self, people)
+        dlg = PersonDialog(self, people, self.mastodon, typing)
         ok = dlg.ShowModal() == wx.ID_OK
         person, handle = dlg.person(), dlg.handle()
         dlg.Destroy()
@@ -2274,21 +2317,21 @@ class MainFrame(wx.Frame):
         separator()
         add("Open link", "Ctrl+Shift+Enter", self.open_link, bool(item and core.get_links(item)))
         add("Play audio or video", "Enter", self.play,
-            bool(item and (core.get_audio_url(item) or core.get_youtube_url(item) or core.get_suno_url(item))))
+            bool(item and (core.get_sound(item)[0] or core.get_youtube_url(item) or core.get_suno_url(item))))
         add("Describe picture", "Enter", self.describe_pictures,
             bool(item and core.undescribed_pictures(item)))
         pictures = core.get_pictures(item) if item else []
-        sound = bool(item and (core.get_audio_url(item) or core.get_youtube_url(item)))
+        sound = bool(item and (core.get_sound(item)[0] or core.get_youtube_url(item)))
         add("Download " + " or ".join((["picture" if len(pictures) == 1 else "pictures"] if pictures else [])
-                                      + (["audio"] if sound else [])),
+                                      + ([core.get_sound(item)[1] or "audio"] if sound else [])),
             "Ctrl+D", self.download, bool(pictures or sound))
         add("Translate", "Ctrl+T", self.translate, has_post)
         add("Vote or see poll results", "O", self.vote, bool(post.get('poll')))
         add("View whole post", "V", self.view_post, bool(item))
         add("Open thread", "T", self.open_thread, has_post)
         add("Profile", "I", self.show_profile, bool(item))
-        add("Posts by", "U", self.person_posts, bool(item))
-        add("Posts by someone else...", "Shift+U", lambda: self.person_posts(always_ask=True))
+        add("Posts by...", "U", self.person_posts, bool(item))
+        add("Posts by someone else...", "Shift+U", lambda: self.person_posts(typing=True))
         separator()
         add("Follow or unfollow", "L", self.follow_menu, bool(item))
         add("Hide or show boosts from", "X", self.toggle_boosts_from, bool(item))
@@ -2328,12 +2371,12 @@ class MainFrame(wx.Frame):
         if not item:
             say("No post selected.")
             return
-        audio_url = core.get_audio_url(item)
+        audio_url, what = core.get_sound(item)
         if audio_url:
             self.player.loading += 1
             self.player.source = ('audio', audio_url, audio_file_name(item, audio_url))
-            say("Loading audio...")
-            self.player.play(audio_url, "audio", "Playing audio.")
+            say(f"Loading {what}...")
+            self.player.play(audio_url, what, f"Playing {what}.")
             return
         youtube_url = core.get_youtube_url(item)
         if youtube_url:
@@ -2343,7 +2386,7 @@ class MainFrame(wx.Frame):
         elif core.undescribed_pictures(item):
             self.describe_pictures()
         else:
-            say("No audio, YouTube link, Suno song or undescribed picture found.")
+            say("No audio, video, YouTube link, Suno song or undescribed picture found.")
 
     # --- Describing pictures ---
 
@@ -2497,8 +2540,8 @@ class MainFrame(wx.Frame):
             choices.append((i, (f"Picture {i}: " if len(pictures) > 1 else "Picture: ") + description))
         if len(pictures) > 1:
             choices.append(('all', f"All {len(pictures)} pictures"))
-        if core.get_audio_url(item):
-            choices.append(('audio', "Audio"))
+        if core.get_sound(item)[0]:
+            choices.append(('audio', core.get_sound(item)[1].capitalize()))
         elif core.get_youtube_url(item):
             choices.append(('audio', "YouTube link's sound"))
         elif self.player.source and self.player.source[0] != 'suno' and self.player.is_playing():
@@ -2545,10 +2588,10 @@ class MainFrame(wx.Frame):
         threading.Thread(target=worker, daemon=True).start()
 
     def download_audio(self):
-        """Save the post's audio, or its YouTube link's sound, to a file you
+        """Save the post's audio or video, or its YouTube link's sound, to a file you
         name. With no audio in the post, what's playing."""
         item = self.current()
-        audio_url = core.get_audio_url(item) if item else None
+        audio_url = core.get_sound(item)[0] if item else None
         youtube_url = None if audio_url or not item else core.get_youtube_url(item)
         if audio_url:
             source = ('audio', audio_url, audio_file_name(item, audio_url))
@@ -2562,11 +2605,12 @@ class MainFrame(wx.Frame):
             source = self.player.source
             say("Downloading what's playing.")
         else:
-            say("No picture, audio or YouTube link to download.")
+            say("No picture, audio, video or YouTube link to download.")
             return
         kind, url, name = source
         if kind == 'audio':
-            path = self.ask_save_path(name)
+            is_video = (mimetypes.guess_type(name)[0] or "").startswith("video/")
+            path = self.ask_save_path(name, "video" if is_video else "audio")
             if path:
                 self.start_download(lambda: download_file(url, path), path)
             return
@@ -2603,7 +2647,7 @@ class MainFrame(wx.Frame):
         (your Downloads folder the first time). None if cancelled."""
         folder = self.download_folder()
         ext = os.path.splitext(name)[1] or ".mp3"
-        if what == "picture":  # two posts by one person on one day would get the same name
+        if what != "audio":  # two posts by one person on one day would get the same name
             name = os.path.basename(unused_path(os.path.join(folder, name)))
         dlg = wx.FileDialog(self, f"Save {what} as", folder, name,
                             f"{what.capitalize()} (*{ext})|*{ext}|All files|*.*",

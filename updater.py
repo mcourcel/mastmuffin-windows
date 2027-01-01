@@ -42,9 +42,15 @@ def version_key(version):
 def latest_release(repo, asset_name):
     """The newest release on GitHub. Only asks for public information."""
     import requests
-    reply = requests.get(f"https://api.github.com/repos/{repo}/releases/latest", timeout=15,
-                         headers={"Accept": "application/vnd.github+json", "User-Agent": "update-check"})
-    reply.raise_for_status()
+    try:
+        reply = requests.get(f"https://api.github.com/repos/{repo}/releases/latest", timeout=15,
+                             headers={"Accept": "application/vnd.github+json", "User-Agent": "update-check"})
+    except requests.RequestException:
+        raise RuntimeError("Could not reach GitHub. Check your internet connection.") from None
+    if reply.status_code in (403, 429):
+        raise RuntimeError("GitHub is busy. Try again in an hour.")
+    if reply.status_code != 200:
+        raise RuntimeError(f"GitHub answered with error {reply.status_code}.")
     data = reply.json()
     asset = next((a for a in data.get("assets") or [] if a["name"] == asset_name), None)
     return {'version': data["tag_name"].lstrip("vV"), 'news': plain(data.get("body") or ""),
@@ -241,14 +247,23 @@ class Updates:
     """Checks for, offers and installs updates for one main window.
 
     say(text) speaks a message. get(key, default) and put(key, value) read
-    and save a setting. data_folder is the program's own AppData folder."""
+    and save a setting. data_folder is the program's own AppData folder.
+    quit() closes the program, if closing the window doesn't. occupied()
+    says whether something unfinished, such as a half-typed message, is in
+    the main window; updates wait until it isn't."""
 
-    def __init__(self, frame, name, version, repo, asset, about, say, get, put, data_folder):
+    RETRIES = 5    # at the start, in case the internet isn't there yet
+
+    def __init__(self, frame, name, version, repo, asset, about, say, get, put, data_folder,
+                 quit=None, occupied=None):
         self.frame, self.name, self.version = frame, name, version
         self.repo, self.asset, self.about_text = repo, asset, about
         self.say, self.get, self.put = say, get, put
         self.staging = os.path.join(data_folder, "Update")
         self.page = f"https://github.com/{repo}"
+        self.quit = quit or frame.Close
+        self.occupied = occupied or (lambda: False)
+        self.retries = self.RETRIES
         self.busy = False
         self.percent = None    # how far a download has got
 
@@ -320,22 +335,26 @@ class Updates:
             self.busy = False
             if asked and error:
                 self._message(f"Could not check for updates. {error}", wx.ICON_ERROR)
+            elif error and self.retries:
+                self.retries -= 1
+                wx.CallLater(60 * 1000, self.check, False)
             elif asked:
                 self._message(f"You have the newest version, {self.version}.")
         elif not asked and self.get('skip_version', None) == release['version']:
             self.busy = False
         else:
-            self._when_free(lambda: self._offer(release))
+            self._when_free(lambda: self._offer(release), asked)
 
-    def _when_free(self, action):
+    def _when_free(self, action, even_occupied=False):
         """Run action once you're in the program's main window, not typing in
-        one of its boxes or using something else."""
+        one of its boxes, in the middle of something, or using another
+        program."""
         if not self.frame:
             return
-        if self.frame.IsActive() and self.frame.IsEnabled():
+        if self.frame.IsActive() and self.frame.IsEnabled() and (even_occupied or not self.occupied()):
             action()
         else:
-            wx.CallLater(1000, self._when_free, action)
+            wx.CallLater(1000, self._when_free, action, even_occupied)
 
     def _offer(self, release):
         here = os.path.dirname(sys.executable)
@@ -378,8 +397,13 @@ class Updates:
             except Exception as e:
                 wx.CallAfter(self._not_installed, e)
                 return
-            wx.CallAfter(self._when_free, lambda: self._hand_over(os.path.join(folder, exe_name), here, exe_name))
+            wx.CallAfter(self._downloaded, os.path.join(folder, exe_name), here, exe_name)
         threading.Thread(target=worker, daemon=True).start()
+
+    def _downloaded(self, new_exe, here, exe_name):
+        if self.frame and self.occupied():
+            self.say("The update is ready. It will be installed once you've finished what you're writing.")
+        self._when_free(lambda: self._hand_over(new_exe, here, exe_name))
 
     def _not_installed(self, error):
         self.busy, self.percent = False, None
@@ -394,4 +418,4 @@ class Updates:
         except OSError as e:
             self._not_installed(e)
             return
-        self.frame.Close()
+        self.quit()
