@@ -11,7 +11,7 @@ import sqlite3
 import threading
 import time
 import warnings
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from bs4 import BeautifulSoup, MarkupResemblesLocatorWarning
 from mastodon import StreamListener
@@ -1080,3 +1080,182 @@ def describe_poll_results(poll):
     if voters is None:
         voters = poll.get('votes_count') or 0
     return ", ".join(parts) + f". {voters} {'person' if voters == 1 else 'people'} voted."
+
+
+# --- Scheduled posts ---
+#
+# The server keeps a scheduled post and publishes it when its time comes, so
+# MastMuffin doesn't have to be running then.
+
+SCHEDULE_MINIMUM = timedelta(minutes=5)   # Mastodon's own rule
+
+MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september",
+          "october", "november", "december"]
+WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+
+
+def clock_time(when):
+    return f"{when.hour % 12 or 12}:{when.minute:02d} {'AM' if when.hour < 12 else 'PM'}"
+
+
+def describe_when(value, now=None):
+    """'today at 3:30 PM', 'tomorrow at 9:00 AM' or 'Monday, January 5 at
+    9:00 AM', in this computer's time."""
+    when = parse_time(value)
+    if when is None:
+        return "an unknown time"
+    when = when.astimezone()
+    today = (now or datetime.now()).date()
+    days = (when.date() - today).days
+    if days in (0, 1):
+        day = "today" if days == 0 else "tomorrow"
+    else:
+        day = f"{when.strftime('%A')}, {when.strftime('%B')} {when.day}"
+        if when.year != today.year:
+            day += f", {when.year}"
+    return f"{day} at {clock_time(when)}"
+
+
+def quick_times(now=None):
+    """Times to offer for a scheduled post: (timedelta from when it's sent,
+    or a datetime in this computer's time, and a label)."""
+    now = now or datetime.now()
+    def at(days, hour):
+        return datetime.combine(now.date() + timedelta(days=days), datetime.min.time()).replace(hour=hour)
+    def label(name, when):
+        return f"{name}, {when.strftime('%A')}, {when.strftime('%B')} {when.day} at {clock_time(when)}"
+    times = [(timedelta(hours=1), "In 1 hour"), (timedelta(hours=3), "In 3 hours")]
+    if at(0, 18) - now > timedelta(minutes=30):
+        times.append((at(0, 18), "This evening at 6:00 PM"))
+    times.append((at(1, 9), label("Tomorrow morning", at(1, 9))))
+    times.append((at(1, 18), label("Tomorrow evening", at(1, 18))))
+    to_monday = (7 - now.weekday()) % 7 or 7
+    if to_monday > 1:
+        when = at(to_monday, 9)
+        times.append((when, f"Monday morning, {when.strftime('%B')} {when.day} at {clock_time(when)}"))
+    return times
+
+
+WHEN_EXAMPLES = "For example: tomorrow 3 PM, Friday 9:30 AM, or January 5 noon."
+
+
+def parse_when(text, now=None):
+    """The time typed, in this computer's time. ValueError, with a message
+    to say, for anything that isn't completely clear: a post that goes out
+    at the wrong time is worse than being asked again."""
+    now = now or datetime.now()
+    words = text.lower().replace(",", " ")
+    words = re.sub(r"\b([ap])\.\s?m\b\.?", r"\1m", words)
+    words = " ".join(w for w in words.split() if w not in ("at", "on", "the"))
+    if not words:
+        raise ValueError(f"Type the date and time to post it. {WHEN_EXAMPLES}")
+
+    m = re.fullmatch(r"in (\d{1,4}|an?) (minute|hour|day|week)s?", words)
+    if m:
+        n = 1 if m[1].startswith("a") else int(m[1])
+        return now + timedelta(**{m[2] + "s": n})
+
+    found = list(re.finditer(r"(?<![\d:-])(\d{1,2})(?::(\d{2}))? ?(am|pm)\b|(?<![\d:-])(\d{1,2}):(\d{2})(?![\d:])|\bnoon\b",
+                             words))
+    if not found:
+        raise ValueError(f"That needs a time of day, with AM or PM. {WHEN_EXAMPLES}")
+    if len(found) > 1:
+        raise ValueError(f"That has more than one time in it. {WHEN_EXAMPLES}")
+    m = found[0]
+    if m[0] == "noon":
+        hour, minute = 12, 0
+    elif m[3]:
+        hour, minute = int(m[1]), int(m[2] or 0)
+        if not 1 <= hour <= 12:
+            raise ValueError(f"{m[0]} isn't a time of day.")
+        hour = hour % 12 + (12 if m[3] == "pm" else 0)
+    else:
+        hour, minute = int(m[4]), int(m[5])
+        if 1 <= hour <= 12:
+            raise ValueError(f"Add AM or PM after {m[0]}.")
+    if hour > 23 or minute > 59:
+        raise ValueError(f"{m[0]} isn't a time of day.")
+
+    def on(day):
+        return datetime(day.year, day.month, day.day, hour, minute)
+    day = " ".join((words[:m.start()] + " " + words[m.end():]).split())
+    today = now.date()
+    if not day:
+        return on(today) if on(today) > now else on(today + timedelta(days=1))
+    if day == "today":
+        return on(today)
+    if day == "tomorrow":
+        return on(today + timedelta(days=1))
+    for i, name in enumerate(WEEKDAYS):
+        if len(day) >= 3 and name.startswith(day):
+            when = on(today + timedelta(days=(i - today.weekday()) % 7))
+            return when if when > now else when + timedelta(days=7)
+    year = month = number = None
+    iso = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", day)
+    named = (re.fullmatch(r"(?P<month>[a-z]{3,}) (?P<day>\d{1,2})(?:st|nd|rd|th)?(?: (?P<year>\d{4}))?", day)
+             or re.fullmatch(r"(?P<day>\d{1,2})(?:st|nd|rd|th)? (?P<month>[a-z]{3,})(?: (?P<year>\d{4}))?", day))
+    if iso:
+        year, month, number = (int(x) for x in iso.groups())
+    elif named:
+        month = next((i for i, name in enumerate(MONTHS, 1) if name.startswith(named['month'])), None)
+        number, year = int(named['day']), int(named['year']) if named['year'] else None
+    if not month:
+        raise ValueError(f"I don't understand the date {day}. {WHEN_EXAMPLES}")
+    try:
+        when = on(datetime(year or now.year, month, number))
+        if year is None and when < now:
+            when = on(datetime(now.year + 1, month, number))
+    except ValueError:
+        raise ValueError(f"There's no such date as {day}.") from None
+    return when
+
+
+def check_when(when, now=None):
+    """when (a time on this computer's clock) ready for the server, or
+    ValueError with a message if it's too soon for Mastodon."""
+    when = when.astimezone()
+    now = (now or datetime.now()).astimezone()
+    if when <= now:
+        raise ValueError("That time has already passed.")
+    if when <= now + SCHEDULE_MINIMUM:
+        raise ValueError("A scheduled post has to be more than 5 minutes from now.")
+    return when
+
+
+def is_scheduled(result):
+    """What the server sent back is a post waiting for its time, not one
+    it has published."""
+    return bool(result) and 'content' not in result and bool(result.get('scheduled_at'))
+
+
+def fetch_scheduled(mastodon):
+    """All your scheduled posts, the next one to go out first."""
+    posts, seen, last_id = [], set(), None
+    while len(posts) < 400:   # servers allow 300
+        page = [p for p in mastodon.scheduled_statuses(max_id=last_id, limit=40) if str(p['id']) not in seen]
+        if not page:
+            break
+        seen.update(str(p['id']) for p in page)
+        posts += page
+        last_id = page[-1]['id']
+    return sorted(posts, key=lambda p: parse_time(p['scheduled_at']))
+
+
+def scheduled_summary(post, now=None):
+    """A scheduled post's line in the list."""
+    params = post.get('params') or {}
+    when = describe_when(post['scheduled_at'], now)
+    parts = [f"{when[0].upper()}{when[1:]}: {' '.join((params.get('text') or '').split()) or 'no text'}"]
+    if params.get('poll'):
+        parts.append("Poll")
+    if params.get('in_reply_to_id'):
+        parts.append("Reply")
+    if params.get('quoted_status_id'):
+        parts.append("Quote")
+    media = post.get('media_attachments') or params.get('media_ids') or []
+    if media:
+        parts.append(plural(len(media), "attachment"))
+    who = {'unlisted': "Quiet public", 'private': "Followers only", 'direct': "Direct"}.get(params.get('visibility'))
+    if who:
+        parts.append(who)
+    return ". ".join(parts) + "."

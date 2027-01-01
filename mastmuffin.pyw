@@ -16,6 +16,7 @@ import threading
 import time
 import webbrowser
 import winsound
+from datetime import datetime, timedelta
 from urllib.parse import unquote, urlparse
 
 import wx
@@ -38,7 +39,7 @@ except Exception as e:
     PRISM_ERROR = f"{type(e).__name__}: {e}"
 
 APP_NAME = "MastMuffin"
-VERSION = "1.5.1"   # the release's tag on GitHub, without the v
+VERSION = "1.6.0"   # the release's tag on GitHub, without the v
 REPO = "mcourcel/mastmuffin-windows"
 RELEASE_ZIP = "MastMuffin-Windows.zip"
 ABOUT_TEXT = """A Mastodon client that talks through your screen reader.
@@ -113,6 +114,8 @@ In the box where you type: Enter sends, Shift+Enter starts a new line, Escape ca
 When you reply or send a direct message, Tab from the box to the list of people in the conversation. Everyone starts ticked; arrow to anyone who asked to be left out and press Space to untick them, so their @name isn't added. A direct message needs at least one person ticked.
 New posts, replies and quotes have a "Who can see it" combo box below the box you type in (Alt+W goes straight to it): Public; Quiet public, which anyone can see but is kept out of public timelines; Followers only; or Direct, which only the people mentioned see. A new post starts on the setting from your Mastodon preferences. A reply starts as private as the post you're replying to, or your own setting if that's more private. MastMuffin says which it was sent as, for example "Reply sent to followers only."
 Attachments: in the box where you type a new post, reply, direct message or quote, Tab to "Attach media" (or press Alt+M), choose a picture, video or sound, then type a description of it for people who can't see or hear it. The attachments list shows what's attached; "Remove attachment" (Alt+R) takes the selected one off.
+Scheduling: "When to post" (Alt+N), in the box where you type and on the new poll form, starts on Now. Choose a time from it, such as "In 1 hour" or "Tomorrow morning", or choose "Another date and time", press Tab and type it: tomorrow 3 PM, Friday 9:30 AM, January 5 noon, or in 2 hours. MastMuffin says when it will go out. Your Mastodon server keeps the post and publishes it, so MastMuffin and your computer can be off. It has to be more than 5 minutes from now.
+9: your scheduled posts, the next one first. Enter changes the time of the one you're on, Delete deletes it, and Escape closes the list. To change the words, delete it and write it again.
 
 Responding
 F: favourite, or remove your favourite.
@@ -901,7 +904,63 @@ class NameCompletion:
         say(f"@{acct}")
 
 
-class ComposeDialog(NameCompletion, wx.Dialog):
+class WhenChoice:
+    """A "When to post" combo box for a dialog, and a box to type a date and
+    time in, used only when "Another date and time" is chosen."""
+
+    when_box = None
+
+    def add_when(self, sizer, now=True):
+        """Without now, there's no "Now" to choose (for changing the time of
+        a post that's already scheduled)."""
+        self.times = ([(None, "Now")] if now else []) + core.quick_times()
+        row = wx.BoxSizer(wx.HORIZONTAL)
+        row.Add(wx.StaticText(self, label="Whe&n to post:"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        self.when_choice = wx.Choice(self, choices=[label for _, label in self.times]
+                                     + ["Another date and time, typed in the next box"])
+        self.when_choice.SetName("When to post")
+        self.when_choice.SetSelection(0)
+        row.Add(self.when_choice, 1)
+        sizer.Add(row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+        row = wx.BoxSizer(wx.HORIZONTAL)
+        name = "Date and time, such as tomorrow 3 PM"
+        row.Add(wx.StaticText(self, label=name + ":"), 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
+        self.when_box = wx.TextCtrl(self)
+        self.when_box.SetName(name)
+        self.when_box.Disable()
+        row.Add(self.when_box, 1)
+        sizer.Add(row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+        self.when_choice.Bind(wx.EVT_CHOICE, self.on_when)
+
+    def on_when(self, event):
+        self.when_box.Enable(self.when_choice.GetSelection() == len(self.times))
+
+    def when(self):
+        """None for now, or the time chosen. ValueError, with a message to
+        say, if it can't be used."""
+        if self.when_box is None:
+            return None
+        i = self.when_choice.GetSelection()
+        when = self.times[i][0] if i < len(self.times) else core.parse_when(self.when_box.GetValue())
+        if when is None:
+            return None
+        if isinstance(when, timedelta):
+            when = datetime.now() + when
+        return core.check_when(when)
+
+    def when_problem(self):
+        """Says what's wrong with the time and goes to it. True if there's a
+        problem; otherwise the time is kept in self.chosen_when."""
+        try:
+            self.chosen_when = self.when()
+            return False
+        except ValueError as e:
+            say(str(e))
+            (self.when_box if self.when_box.IsEnabled() else self.when_choice).SetFocus()
+            return True
+
+
+class ComposeDialog(NameCompletion, WhenChoice, wx.Dialog):
     """A box to type a post in. Enter sends, Shift+Enter is a new line. On an
     @name, Up and Down Arrows go through matching people and Tab puts one in.
 
@@ -910,11 +969,15 @@ class ComposeDialog(NameCompletion, wx.Dialog):
     left out. With people_required, at least one must stay ticked.
 
     With visibility (public, unlisted, private or direct), a "Who can see
-    it" combo box starts on that choice."""
+    it" combo box starts on that choice. With scheduling, a "When to post"
+    combo box lets the post wait for its time; chosen_when is that time, or
+    None for now."""
+
+    chosen_when = None
 
     def __init__(self, parent, prompt, default="", mastodon=None, limit=500, max_media=0,
-                 people=None, people_required=False, visibility=None):
-        super().__init__(parent, title=prompt, size=(560, 400),
+                 people=None, people_required=False, visibility=None, scheduling=False):
+        super().__init__(parent, title=prompt, size=(560, 480 if scheduling else 400),
                          style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
         self.setup_completion(mastodon)
         self.limit = limit
@@ -940,6 +1003,8 @@ class ComposeDialog(NameCompletion, wx.Dialog):
             self.audience.SetSelection(keys.index(visibility) if visibility in keys else 0)
             row.Add(self.audience, 1)
             sizer.Add(row, 0, wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
+        if scheduling:
+            self.add_when(sizer)
         self.people_list = None
         if self.people:
             title = "People in this conversation (untick anyone to leave out)"
@@ -1003,6 +1068,8 @@ class ComposeDialog(NameCompletion, wx.Dialog):
             say("A direct post goes only to the people it mentions, and this mentions no one. "
                 "Type an @name, or choose who can see it.")
             return
+        if self.when_problem():
+            return
         self.EndModal(wx.ID_OK)
 
     def update_media(self):
@@ -1053,7 +1120,12 @@ class ComposeDialog(NameCompletion, wx.Dialog):
     def on_key(self, event):
         key = event.GetKeyCode()
         mods = event.GetModifiers()
-        if wx.Window.FindFocus() is not self.text:
+        focus = wx.Window.FindFocus()
+        if (self.when_box is not None and focus is self.when_box and mods == wx.MOD_NONE
+                and key in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER)):
+            self.send()
+            return
+        if focus is not self.text:
             event.Skip()
             return
         if key in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER) and mods in (wx.MOD_NONE, wx.MOD_CONTROL):
@@ -1065,9 +1137,12 @@ class ComposeDialog(NameCompletion, wx.Dialog):
         self.on_text(None)
 
 
-class PollDialog(wx.Dialog):
+class PollDialog(WhenChoice, wx.Dialog):
     """The whole poll on one form: the question, a box for each answer, how
-    long it runs, and whether people can pick more than one answer."""
+    long it runs, whether people can pick more than one answer, and when to
+    post it."""
+
+    chosen_when = None
 
     def __init__(self, parent, max_options, max_length, durations):
         super().__init__(parent, title="New poll", style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
@@ -1103,7 +1178,8 @@ class PollDialog(wx.Dialog):
         buttons.Add(cancel)
         sizer = wx.BoxSizer(wx.VERTICAL)
         sizer.Add(grid, 1, wx.EXPAND | wx.ALL, 10)
-        sizer.Add(self.multiple, 0, wx.LEFT | wx.RIGHT, 10)
+        sizer.Add(self.multiple, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 10)
+        self.add_when(sizer)
         sizer.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 10)
         self.SetSizerAndFit(sizer)
         self.SetEscapeId(wx.ID_CANCEL)
@@ -1137,7 +1213,127 @@ class PollDialog(wx.Dialog):
             say(message)
             box.SetFocus()
             return
+        if self.when_problem():
+            return
         self.EndModal(wx.ID_OK)
+
+
+class TimeDialog(WhenChoice, wx.Dialog):
+    """A new time for a scheduled post, in chosen_when."""
+
+    chosen_when = None
+
+    def __init__(self, parent, current):
+        super().__init__(parent, title="Change the time", style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
+        sizer = wx.BoxSizer(wx.VERTICAL)
+        sizer.Add(wx.StaticText(self, label=f"Now set for {current}."), 0, wx.ALL, 8)
+        self.add_when(sizer, now=False)
+        ok = wx.Button(self, wx.ID_OK, "&Change")
+        ok.SetDefault()
+        ok.Bind(wx.EVT_BUTTON, lambda e: self.when_problem() or self.EndModal(wx.ID_OK))
+        buttons = wx.BoxSizer(wx.HORIZONTAL)
+        buttons.Add(ok, 0, wx.RIGHT, 8)
+        buttons.Add(wx.Button(self, wx.ID_CANCEL, "Cancel"))
+        sizer.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 8)
+        self.SetSizerAndFit(sizer)
+        self.SetEscapeId(wx.ID_CANCEL)
+        self.when_choice.SetFocus()
+
+
+class ScheduledDialog(wx.Dialog):
+    """Your scheduled posts, the next one first. Enter changes the time of
+    the one you're on, Delete cancels it."""
+
+    def __init__(self, parent, mastodon, posts):
+        super().__init__(parent, title="Scheduled posts", size=(640, 400),
+                         style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
+        self.mastodon = mastodon
+        self.posts = list(posts)
+        self.list = wx.ListBox(self, style=wx.LB_SINGLE | wx.LB_HSCROLL | wx.WANTS_CHARS)
+        self.list.SetName("Scheduled posts")
+        self.change = wx.Button(self, label="Change &time...")
+        self.remove = wx.Button(self, label="&Delete")
+        self.change.Bind(wx.EVT_BUTTON, lambda e: self.change_time())
+        self.remove.Bind(wx.EVT_BUTTON, lambda e: self.delete())
+        buttons = wx.BoxSizer(wx.HORIZONTAL)
+        buttons.Add(self.change, 0, wx.RIGHT, 8)
+        buttons.Add(self.remove, 0, wx.RIGHT, 8)
+        buttons.Add(wx.Button(self, wx.ID_CANCEL, "Close"))
+        sizer = wx.BoxSizer(wx.VERTICAL)
+        sizer.Add(self.list, 1, wx.EXPAND | wx.ALL, 8)
+        sizer.Add(buttons, 0, wx.ALIGN_RIGHT | wx.ALL, 8)
+        self.SetSizer(sizer)
+        self.SetEscapeId(wx.ID_CANCEL)
+        self.list.Bind(wx.EVT_LISTBOX_DCLICK, lambda e: self.change_time())
+        self.Bind(wx.EVT_CHAR_HOOK, self.on_key)
+        self.show_posts(0)
+        self.list.SetFocus()
+
+    def show_posts(self, selected):
+        self.list.Set([core.scheduled_summary(p) for p in self.posts] or ["No scheduled posts"])
+        self.list.SetSelection(max(0, min(selected, len(self.posts) - 1)))
+        self.change.Enable(bool(self.posts))
+        self.remove.Enable(bool(self.posts))
+
+    def current(self):
+        i = self.list.GetSelection()
+        return self.posts[i] if 0 <= i < len(self.posts) else None
+
+    def on_key(self, event):
+        key = event.GetKeyCode()
+        if wx.Window.FindFocus() is self.list and event.GetModifiers() == wx.MOD_NONE:
+            if key in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER):
+                self.change_time()
+                return
+            if key in (wx.WXK_DELETE, wx.WXK_NUMPAD_DELETE):
+                self.delete()
+                return
+        event.Skip()
+
+    def change_time(self):
+        post = self.current()
+        if not post:
+            return
+        dlg = TimeDialog(self, core.describe_when(post['scheduled_at']))
+        when = dlg.chosen_when if dlg.ShowModal() == wx.ID_OK else None
+        dlg.Destroy()
+        if when is None:
+            return
+        try:
+            with busy():
+                updated = self.mastodon.scheduled_status_update(post['id'], when)
+        except Exception as e:
+            say(f"Could not change the time. {e}")
+            return
+        post['scheduled_at'] = updated['scheduled_at']
+        self.posts.sort(key=lambda p: core.parse_time(p['scheduled_at']))
+        self.show_posts(next(i for i, p in enumerate(self.posts) if p is post))
+        self.list.SetFocus()
+        say(f"Now scheduled for {core.describe_when(post['scheduled_at'])}.", interrupt=False)
+
+    def delete(self):
+        post = self.current()
+        if not post:
+            return
+        dlg = wx.MessageDialog(self, f"Delete this scheduled post? It won't be published. "
+                                     f"{core.scheduled_summary(post)}", APP_NAME,
+                               wx.YES_NO | wx.ICON_QUESTION | wx.NO_DEFAULT)
+        sure = dlg.ShowModal() == wx.ID_YES
+        dlg.Destroy()
+        if not sure:
+            say("Not deleted.")
+            return
+        try:
+            with busy():
+                self.mastodon.scheduled_status_delete(post['id'])
+        except Exception as e:
+            say(f"Could not delete it. {e}")
+            return
+        i = self.list.GetSelection()
+        self.posts.remove(post)
+        self.show_posts(i)
+        self.list.SetFocus()
+        say("Scheduled post deleted.", interrupt=False)
 
 
 class PersonDialog(NameCompletion, wx.Dialog):
@@ -1447,6 +1643,8 @@ class MainFrame(wx.Frame):
         self.Bind(wx.EVT_MENU, lambda e: self.acting_on(self.download), download_item)
         translate_item = menu.Append(wx.ID_ANY, "&Translate post\tCtrl+T")
         self.Bind(wx.EVT_MENU, lambda e: self.acting_on(self.translate), translate_item)
+        scheduled_item = menu.Append(wx.ID_ANY, "&Scheduled posts (9)...")
+        self.Bind(wx.EVT_MENU, lambda e: self.acting_on(self.scheduled_posts), scheduled_item)
         self.timing_item = menu.AppendCheckItem(wx.ID_ANY, "Record a &timing log")
         self.timing_item.Check(timing.enabled)
         self.Bind(wx.EVT_MENU, lambda e: self.toggle_timing(), self.timing_item)
@@ -1817,22 +2015,23 @@ class MainFrame(wx.Frame):
     def ask_post(self, prompt, visibility=None):
         """The post box with attachments and, given a visibility to start
         on, the "Who can see it" choice. (text, [(path, description)],
-        visibility), or None if cancelled."""
+        visibility, when), or None if cancelled. when is None for now."""
         answer = self.ask_post_to(prompt, [], visibility=visibility)
-        return answer and (answer[0], answer[1], answer[3])
+        return answer and (answer[0], answer[1], answer[3], answer[4])
 
     def ask_post_to(self, prompt, people, required=False, visibility=None):
         """The post box with a checkbox for each of people (accounts), all
-        ticked. (text, media, [accounts still ticked], visibility), or None
-        if cancelled."""
+        ticked. (text, media, [accounts still ticked], visibility, when), or
+        None if cancelled."""
         choices = [(get_clean_handle(p), f"{get_display_name(p)}, {get_clean_handle(p)}") for p in people]
         dlg = ComposeDialog(self, prompt, "", self.mastodon, self.limit, self.max_media,
-                            people=choices, people_required=required, visibility=visibility)
+                            people=choices, people_required=required, visibility=visibility,
+                            scheduling=True)
         result = None
         if dlg.ShowModal() == wx.ID_OK:
             ticked = set(dlg.chosen())
             result = (dlg.value(), list(dlg.media), [p for p in people if get_clean_handle(p) in ticked],
-                      dlg.visibility())
+                      dlg.visibility(), dlg.chosen_when)
         dlg.Destroy()
         return result
 
@@ -1874,6 +2073,29 @@ class MainFrame(wx.Frame):
         except Exception as e:
             say(f"Could not send it. {e}")
             return None
+
+    def was_scheduled(self, result):
+        """Says when a post will go out, if it's waiting for its time."""
+        if not core.is_scheduled(result):
+            return False
+        say(f"Scheduled for {core.describe_when(result['scheduled_at'])}.")
+        return True
+
+    def scheduled_posts(self):
+        """9: the posts waiting on the server for their time."""
+        say("Loading scheduled posts...")
+        try:
+            with busy():
+                posts = core.fetch_scheduled(self.mastodon)
+        except Exception as e:
+            say(f"Could not load your scheduled posts. {e}")
+            return
+        if not posts:
+            say("No scheduled posts.")
+            return
+        dlg = ScheduledDialog(self, self.mastodon, posts)
+        dlg.ShowModal()
+        dlg.Destroy()
 
     def choose(self, choices, prompt, default=None):
         """choices: list of (key, label). Returns the chosen key or None."""
@@ -1983,6 +2205,8 @@ class MainFrame(wx.Frame):
             self.acting_on(lambda: self.open_feed(self.feed_order()[int(ch) - 1]))
         elif ch == '8' and mods == wx.MOD_NONE:
             self.acting_on(self.hashtag_menu)
+        elif ch == '9' and mods == wx.MOD_NONE:
+            self.acting_on(self.scheduled_posts)
         else:
             action = {
                 'h': self.show_help, 'v': self.view_post, 'i': self.show_profile, 't': self.open_thread,
@@ -2720,9 +2944,9 @@ class MainFrame(wx.Frame):
         answer = self.ask_post("New post", self.default_visibility)
         if not answer:
             return
-        text, media, visibility = answer
-        new_post = self.send_post(text, media, visibility=visibility)
-        if new_post:
+        text, media, visibility, when = answer
+        new_post = self.send_post(text, media, visibility=visibility, scheduled_at=when)
+        if new_post and not self.was_scheduled(new_post):
             self.posted(new_post, self.feed_for(visibility))
             say("Published" + self.sent_to(visibility) + ".")
 
@@ -2738,11 +2962,11 @@ class MainFrame(wx.Frame):
                                   visibility=self.reply_visibility(post))
         if not answer:
             return
-        text, media, people, visibility = answer
+        text, media, people, visibility, when = answer
         handles = " ".join(get_clean_handle(p) for p in people)
         new_post = self.send_post(f"{handles} {text}".strip(), media, in_reply_to_id=post['id'],
-                                  visibility=visibility)
-        if not new_post:
+                                  visibility=visibility, scheduled_at=when)
+        if not new_post or self.was_scheduled(new_post):
             return
         self.posted(new_post, self.feed_for(visibility))
         say("Reply sent" + self.sent_to(visibility) + ".")
@@ -2767,12 +2991,12 @@ class MainFrame(wx.Frame):
         answer = self.ask_post_to(f"Direct message to {list_names(names)}", recipients, required=True)
         if not answer:
             return
-        text, media, recipients, _ = answer
+        text, media, recipients, _, when = answer
         handles = " ".join(get_clean_handle(p) for p in recipients)
         reply_id = post['id'] if 'content' in post else None
         new_post = self.send_post(f"{handles} {text}".strip(), media, in_reply_to_id=reply_id,
-                                  visibility="direct")
-        if not new_post:
+                                  visibility="direct", scheduled_at=when)
+        if not new_post or self.was_scheduled(new_post):
             return
         self.posted(new_post, "Direct Messages")
         say("Direct message sent.")
@@ -2798,9 +3022,10 @@ class MainFrame(wx.Frame):
                                self.default_visibility)
         if not answer:
             return
-        text, media, visibility = answer
-        new_post = self.send_post(text, media, quoted_status_id=post['id'], visibility=visibility)
-        if not new_post:
+        text, media, visibility, when = answer
+        new_post = self.send_post(text, media, quoted_status_id=post['id'], visibility=visibility,
+                                  scheduled_at=when)
+        if not new_post or self.was_scheduled(new_post):
             return
         self.posted(new_post, self.feed_for(visibility))
         say(f"Quote published. It shows the post once {name} approves." if needs_approval
@@ -2885,6 +3110,7 @@ class MainFrame(wx.Frame):
         dlg = PollDialog(self, max_options, max_length, durations)
         ok = dlg.ShowModal() == wx.ID_OK
         question, options, seconds, label, multiple = dlg.values()
+        when = dlg.chosen_when
         dlg.Destroy()
         if not ok:
             say("Poll cancelled.")
@@ -2892,9 +3118,12 @@ class MainFrame(wx.Frame):
         try:
             with busy():
                 new_post = self.mastodon.status_post(question, poll=self.mastodon.make_poll(
-                    options, expires_in=int(seconds), multiple=multiple))
+                    options, expires_in=int(seconds), multiple=multiple), scheduled_at=when)
         except Exception as e:
             say(f"Could not publish the poll. {e}")
+            return
+        if core.is_scheduled(new_post):
+            say(f"Poll scheduled for {core.describe_when(new_post['scheduled_at'])}. It runs for {label} from then.")
             return
         self.posted(new_post)
         say(f"Poll published. It ends in {label}.")

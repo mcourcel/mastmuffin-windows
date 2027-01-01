@@ -57,6 +57,7 @@ Press F1 or H at any time for the full list.
 | Tab, Shift+Tab (or Alt+Right and Left Arrows) | The next feed, or the one before |
 | Control+Shift+Up and Down Arrows | Move the feed you're in one number nearer 1, or nearer 7 |
 | 8 | Hashtags you follow; open any hashtag; show hidden ones again |
+| 9 | Your scheduled posts: Enter changes the time, Delete deletes one |
 | a | Hashtags in the post: open, follow or unfollow, hide or show |
 | Up and Down Arrows | Previous and next post; Down on the last post loads older ones |
 | Page Up and Page Down | 10 posts up or down |
@@ -109,6 +110,10 @@ When you reply or send a direct message, Tab from the box to the list of people 
 New posts, replies and quotes have a "Who can see it" combo box below the box you type in (Alt+W goes straight to it): Public; Quiet public, which anyone can see but is kept out of public timelines; Followers only; or Direct, which only the people mentioned see. A new post starts on the setting from your Mastodon preferences. A reply starts as private as the post you're replying to, or your own setting if that's more private. MastMuffin says which it was sent as, for example "Reply sent to followers only."
 
 To attach pictures, video or sound to a new post, reply, direct message or quote, Tab to "Attach media" (or press Alt+M) and choose the file. MastMuffin then asks for a description of it for people who can't see or hear it. The attachments list shows what's attached, and "Remove attachment" (Alt+R) takes one off. Your server sets how many you can attach, usually 4 pictures, or 1 video or sound.
+
+To schedule a post, use "When to post" (Alt+N), in the box where you type or on the new poll form. It starts on Now. Choose a time from it, such as "In 1 hour" or "Tomorrow morning", or choose "Another date and time", press Tab and type it: tomorrow 3 PM, Friday 9:30 AM, January 5 noon, or in 2 hours. MastMuffin says when it will go out. Your Mastodon server keeps the post and publishes it, so MastMuffin and your computer can be off. It has to be more than 5 minutes from now.
+
+Press 9 for your scheduled posts, the next one first. Enter changes the time of the one you're on, Delete deletes it, and Escape closes the list. To change the words, delete it and write it again.
 
 ## Audio, YouTube and Suno
 
